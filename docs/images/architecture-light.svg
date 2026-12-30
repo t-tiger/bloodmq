@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="430" viewBox="0 0 900 430" role="img" aria-label="Programs add jobs to Redis, and workers in Blood or BullMQ run them. The dashboard reads the same keys.">
+<defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#1d5fa8"/></marker></defs>
+<g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<rect x="10" y="30" width="230" height="104" rx="10" fill="#ffffff" stroke="#b9c6d2" stroke-width="1.5"/>
+<text x="28" y="61" fill="#17232e" font-size="17" font-weight="600">Your program</text>
+<text x="28" y="86" fill="#51606e" font-size="14.5">Queue.add</text>
+<text x="28" y="107" fill="#51606e" font-size="14.5">or an outbox in SQL</text>
+<rect x="10" y="180" width="230" height="104" rx="10" fill="#ffffff" stroke="#b9c6d2" stroke-width="1.5"/>
+<text x="28" y="211" fill="#17232e" font-size="17" font-weight="600">A BullMQ producer</text>
+<text x="28" y="236" fill="#51606e" font-size="14.5">Node.js, or another language</text>
+<text x="28" y="257" fill="#51606e" font-size="14.5">with the BullMQ v6 format</text>
+<rect x="345" y="87" width="210" height="142" rx="10" fill="#ffffff" stroke="#b4371f" stroke-width="1.5"/>
+<text x="363" y="118" fill="#17232e" font-size="17" font-weight="600">Redis or Valkey</text>
+<text x="363" y="143" fill="#51606e" font-size="14.5">Waiting</text>
+<text x="363" y="164" fill="#51606e" font-size="14.5">Delayed</text>
+<text x="363" y="185" fill="#51606e" font-size="14.5">Active</text>
+<text x="363" y="206" fill="#51606e" font-size="14.5">Completed and failed</text>
+<rect x="660" y="30" width="230" height="104" rx="10" fill="#ffffff" stroke="#b9c6d2" stroke-width="1.5"/>
+<text x="678" y="61" fill="#17232e" font-size="17" font-weight="600">A bloodmq worker</text>
+<text x="678" y="86" fill="#51606e" font-size="14.5">Queue.work</text>
+<text x="678" y="107" fill="#51606e" font-size="14.5">runs your Handler</text>
+<rect x="660" y="180" width="230" height="104" rx="10" fill="#ffffff" stroke="#b9c6d2" stroke-width="1.5"/>
+<text x="678" y="211" fill="#17232e" font-size="17" font-weight="600">A BullMQ worker</text>
+<text x="678" y="236" fill="#51606e" font-size="14.5">shares the queue,</text>
+<text x="678" y="257" fill="#51606e" font-size="14.5">and can take any job</text>
+<rect x="335" y="325" width="230" height="82" rx="10" fill="#ffffff" stroke="#b9c6d2" stroke-width="1.5"/>
+<text x="353" y="356" fill="#17232e" font-size="17" font-weight="600">Dashboard</text>
+<text x="353" y="381" fill="#51606e" font-size="14.5">bloodmq.ui, in your program</text>
+<path d="M240 82H292V127H343" fill="none" stroke="#1d5fa8" stroke-width="2" marker-end="url(#tip)"/><text x="291" y="72" fill="#51606e" font-size="14" text-anchor="middle">add</text>
+<path d="M240 232H292V187H343" fill="none" stroke="#1d5fa8" stroke-width="2" marker-end="url(#tip)"/><text x="291" y="252" fill="#51606e" font-size="14" text-anchor="middle">add</text>
+<path d="M555 127H607V82H658" fill="none" stroke="#1d5fa8" stroke-width="2" marker-end="url(#tip)"/><text x="606" y="72" fill="#51606e" font-size="14" text-anchor="middle">run</text>
+<path d="M555 187H607V232H658" fill="none" stroke="#1d5fa8" stroke-width="2" marker-end="url(#tip)"/><text x="606" y="252" fill="#51606e" font-size="14" text-anchor="middle">run</text>
+<path d="M450 325V231" fill="none" stroke="#1d5fa8" stroke-width="2" marker-end="url(#tip)"/><text x="462" y="284" fill="#51606e" font-size="14" text-anchor="start">read and act</text>
+</g>
+</svg>

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="330" viewBox="0 0 900 330" role="img" aria-label="A job waits, becomes active, and completes, fails or is delayed until its next attempt.">
+<defs><marker id="tip" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#51606e"/></marker></defs>
+<g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, Helvetica, Arial, sans-serif">
+<rect x="230" y="60" width="130" height="46" rx="23" fill="#ffffff" stroke="#1d5fa8" stroke-width="1.5"/><text x="295" y="89" fill="#17232e" font-size="16" font-weight="600" text-anchor="middle">Waiting</text><rect x="490" y="60" width="130" height="46" rx="23" fill="#ffffff" stroke="#1d5fa8" stroke-width="1.5"/><text x="555" y="89" fill="#17232e" font-size="16" font-weight="600" text-anchor="middle">Active</text>
+<rect x="750" y="20" width="130" height="46" rx="23" fill="#ffffff" stroke="#23704f" stroke-width="1.5"/><text x="815" y="49" fill="#17232e" font-size="16" font-weight="600" text-anchor="middle">Completed</text><rect x="750" y="110" width="130" height="46" rx="23" fill="#ffffff" stroke="#b4371f" stroke-width="1.5"/><text x="815" y="139" fill="#17232e" font-size="16" font-weight="600" text-anchor="middle">Failed</text>
+<rect x="360" y="225" width="130" height="46" rx="23" fill="#ffffff" stroke="#b9c6d2" stroke-width="1.5"/><text x="425" y="254" fill="#17232e" font-size="16" font-weight="600" text-anchor="middle">Delayed</text><rect x="10" y="225" width="190" height="46" rx="23" fill="#ffffff" stroke="#b9c6d2" stroke-width="1.5"/><text x="105" y="254" fill="#17232e" font-size="16" font-weight="600" text-anchor="middle">Waiting for children</text>
+<path d="M20 83H227" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="118" y="73" fill="#51606e" font-size="14" text-anchor="middle">add</text>
+<path d="M360 83H487" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="424" y="73" fill="#51606e" font-size="14" text-anchor="middle">a worker takes it</text>
+<path d="M620 75C680 72 690 43 747 43" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="676" y="36" fill="#51606e" font-size="14" text-anchor="middle">Complete</text>
+<path d="M620 91C680 94 690 133 747 133" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="672" y="146" fill="#51606e" font-size="14" text-anchor="middle">no attempts left</text>
+<path d="M575 107C575 200 545 248 493 248" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="584" y="214" fill="#51606e" font-size="14" text-anchor="start">Fail with attempts left, or Delay</text>
+<path d="M400 225C400 170 320 170 305 109" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="398" y="172" fill="#51606e" font-size="14" text-anchor="start">its time has come</text>
+<path d="M105 225C105 150 190 95 228 90" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="150" y="172" fill="#51606e" font-size="14" text-anchor="start">its children</text>
+<text x="150" y="190" fill="#51606e" font-size="14">have finished</text>
+<path d="M815 156V300H285V109" fill="none" stroke="#51606e" stroke-width="1.75" marker-end="url(#tip)"/><text x="690" y="290" fill="#51606e" font-size="14" text-anchor="middle">Queue.retry</text>
+</g>
+</svg>
