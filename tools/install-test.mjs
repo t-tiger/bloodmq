@@ -2,8 +2,8 @@
 // work inside this repository and still ask for more than its manifest declares.
 // Usage: node tools/install-test.mjs   It takes the files of the working tree, committed or not.
 import { execFile } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -16,6 +16,10 @@ const read = f => readFileSync(join(root, f), 'utf8');
 const blocks = page => [...read(page).matchAll(/^ *```blood\n([\s\S]*?)\n *```$/gm)].map(m => m[1]);
 
 try {
+  // Other packages are not what this tests, so it copies those that were downloaded before. bloodmq
+  // cannot be among them, because its address is new each time.
+  const downloaded = join(homedir(), '.cache/blood/v1/pkgs');
+  if (existsSync(downloaded)) cpSync(downloaded, env.BLOOD_PKG_CACHE, { recursive: true, mode: constants.COPYFILE_FICLONE });
   const files = (await run(root, 'git', 'ls-files', '-co', '--exclude-standard', '-z')).split('\0').filter(Boolean);
   for (const f of files) { try { cpSync(join(root, f), join(repo, f)); } catch (e) { if (e.code !== 'ENOENT') throw e; } }
   await run(repo, 'git', 'init', '-q', '-b', 'main');

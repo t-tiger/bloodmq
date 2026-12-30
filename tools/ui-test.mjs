@@ -317,7 +317,7 @@ let failed = 0;
 try {
   for (const port of [REDIS, WRITE, READ, OUTAGE_REDIS, OUTAGE]) if (await listening(port)) throw new Error(`Port ${port} is in use`);
   const app = join(dir, 'dashboard');
-  execFileSync('blood', ['build', 'bloodmq.dashboard.main', '-o', app], { cwd: root, stdio: ['ignore', 'ignore', 'inherit'] });
+  execFileSync('blood', ['build', '--db', '.cache/main', 'bloodmq.dashboard.main', '-o', app], { cwd: root, stdio: ['ignore', 'ignore', 'inherit'] });
   const store = redis(REDIS);
   outage.start();
   await Promise.all([ready(REDIS, store), ready(OUTAGE_REDIS, outage.child)]);

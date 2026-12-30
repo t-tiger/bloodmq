@@ -16,6 +16,8 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const EXAMPLES = ['quickstart', 'embedded', 'demo', 'dashboard'];
+// All build results are in .cache, so that CI can keep them for the next run.
+const MAIN = ['--db', '.cache/main'];
 // Every run is a real one: Blood would otherwise repeat the verdict of an unchanged test.
 process.env.BLOOD_NO_VERDICT_CACHE = '1';
 const run = (cmd, args) => new Promise(done => {
@@ -82,12 +84,12 @@ const report = (name, r, always) => {
 try {
   await serve(26379);
   const checks = [['generated scripts', 'gen-scripts.mjs'], ['generated tests', 'gen-conformance.mjs'], ['generated assets', 'gen-assets.mjs'], ['requirements', 'trace.mjs'], ['diagrams', 'gen-images.mjs'], ['docs', 'check-docs.mjs']];
-  const results = await Promise.all([run('blood', ['check']), ...checks.map(([, file]) => run('node', [join('tools', file), '--check']))]);
+  const results = await Promise.all([run('blood', ['check', ...MAIN]), ...checks.map(([, file]) => run('node', [join('tools', file), '--check']))]);
   report('types', results[0], true);
   checks.forEach(([name], i) => report(name, results[i + 1], true));
   if (!results[0].ok) process.exitCode = 1;
   else {
-    const list = await run('blood', ['test', '--list', ...wanted.flatMap(t => ['-k', t])]);
+    const list = await run('blood', ['test', ...MAIN, '--list', ...wanted.flatMap(t => ['-k', t])]);
     let names = [...list.out.matchAll(/^bloodmq\.(?:tests|quickstart|embedded|guide)\.(.*) \(depth/gm)].map(m => m[1]);
     names = names.filter(n => part(n.endsWith('(sim)') ? 'virtual' : 'real'));
     if (names.some(n => n.endsWith('(postgres)')) && !(await postgres())) {
@@ -118,7 +120,7 @@ try {
     // `blood check` also reads test files, so only a build shows that a program works without them.
     // They share one database, which serves one build at a time.
     const builds = async () => {
-      for (const e of EXAMPLES) report(`build ${e}`, await runInTurn('blood', ['build', `bloodmq.${e}.main`, '-o', join(dir, e)]), true);
+      for (const e of EXAMPLES) report(`build ${e}`, await runInTurn('blood', ['build', ...MAIN, `bloodmq.${e}.main`, '-o', join(dir, e)]), true);
     };
     const install = async () => report('installed in other projects', await runInTurn('node', [join('tools', 'install-test.mjs')], 3), true);
     // Some tests measure how late a job starts, so nothing heavy runs next to those that use real time.

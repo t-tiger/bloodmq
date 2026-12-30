@@ -97,6 +97,17 @@ test "STO-03 a server that may evict keys is refused (faults)" {
     }
 }
 
+/// Reading a count again is safe. The cuts also hit the connections of the test, whose calls then fail.
+priv fn wait_through_cuts(q: bloodmq.Queue, finished: u64) needs { bloodmq.Store, std.sys.Clock, std.tasks.Tasks } fails { bloodmq.Error } {
+    for _ in 0..5 {
+        match try wait_finished(q, finished) {
+            .Err(.Store(.Unavailable(_))) => nap(20)
+            done => return done?
+        }
+    }
+    wait_finished(q, finished)?
+}
+
 test "RUN-09 a worker survives cut connections and loses no job (faults)" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         start_server(26385)?
@@ -113,7 +124,7 @@ test "RUN-09 a worker survives cut connections and loses no job (faults)" {
                     nap(80)
                     let _ = try admin(["CLIENT", "KILL", "TYPE", "normal"])
                 }
-                let waited = try wait_finished(q, 60)
+                let waited = try wait_through_cuts(q, 60)
                 stop.cancel()
                 (std.tasks.Task.join(move worker), waited)
             }

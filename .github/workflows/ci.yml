@@ -37,7 +37,7 @@ jobs:
       # The package starts a server on 6379, which the tests do not use.
       - run: sudo systemctl stop redis-server
       - run: npm ci --prefix interop
-      # What earlier runs on main compiled. It grows with each run, so each week starts from nothing,
+      # What earlier runs on main downloaded and compiled. It grows with each run, so each week starts from nothing,
       # and so does the scheduled run. The tests themselves always run.
       - id: week
         run: echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
@@ -46,7 +46,7 @@ jobs:
         with:
           path: |
             .cache
-            ~/.cache/blood/v1/ws
+            ~/.cache/blood/v1/pkgs
           key: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-${{ github.run_id }}
           restore-keys: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-
       - run: node tools/test.mjs --part=${{ matrix.part }}
@@ -55,7 +55,7 @@ jobs:
         with:
           path: |
             .cache
-            ~/.cache/blood/v1/ws
+            ~/.cache/blood/v1/pkgs
           key: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-${{ github.run_id }}
 
   install:
@@ -68,6 +68,13 @@ jobs:
         with:
           node-version: 24
       - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - id: packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: packages-${{ hashFiles('.tool-versions', 'package.lock') }}
+      - if: steps.packages.outputs.cache-hit != 'true'
+        run: blood pkg fetch
       - run: node tools/install-test.mjs
 
   # Breaks the code on purpose, to see whether the tests notice. It takes long, so it runs once a week.
