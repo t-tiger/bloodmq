@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Documentation
+    url: https://github.com/t-tiger/bloodmq/blob/main/docs/README.md
+    about: Guides for each feature
+  - name: Report a vulnerability
+    url: https://github.com/t-tiger/bloodmq/security/advisories/new
+    about: Please report security problems in private

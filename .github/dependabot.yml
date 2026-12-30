@@ -1,0 +1,10 @@
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: monthly }
+  # BullMQ is left out, because its version decides the scripts that bloodmq carries.
+  - package-ecosystem: npm
+    directory: /interop
+    schedule: { interval: monthly }
+    ignore: [{ dependency-name: bullmq }]

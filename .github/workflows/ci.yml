@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # It installs the version that workspace.blood names.
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: interop/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y clang lld redis-server
+      # The package starts a server on 6379, which the tests do not use.
+      - run: sudo systemctl stop redis-server
+      - run: npm ci --prefix interop
+      - run: node tools/test.mjs
+
+  # Breaks the code on purpose, to see whether the tests notice. It takes long, so it runs once a week.
+  mutate:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ["26379:6379"]
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["26432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: interop/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y clang lld redis-tools
+      - run: npm ci --prefix interop
+      - run: node tools/mutate.mjs

@@ -1,0 +1,9 @@
+# A server for trying bloodmq. The port is not the usual 6379, so that it does not get in the way.
+services:
+  valkey:
+    image: valkey/valkey:9-alpine
+    command: ["valkey-server", "--maxmemory-policy", "noeviction", "--appendonly", "yes"]
+    ports: ["127.0.0.1:6380:6379"]
+    volumes: ["data:/data"]
+volumes:
+  data:
