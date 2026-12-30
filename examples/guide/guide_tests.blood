@@ -1,0 +1,137 @@
+namespace bloodmq.guide
+
+/// Lets a worker run for `ms` of virtual time.
+fn work_for(q: bloodmq.Queue, config: bloodmq.WorkerConfig, ms: u64) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    let stop = std.tasks.CancelSource.new()
+    let ended = scope {
+        let worker = fork { q.work(config, stop)? }
+        let _ = try std.tasks.sleep(std.time.millis(ms.to_i64()))
+        stop.cancel()
+        std.tasks.Task.join(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+}
+
+/// Nothing gets lost in memory, so the worker need not look around every few seconds.
+fn patient() -> bloodmq.WorkerConfig { bloodmq.WorkerConfig { idle_wait_ms: 3_600_000, stalled_check_ms: 3_600_000 } }
+
+fn queued(statuses: Vec<u16>) -> std.sync.Shared<std.sync.Mutex<Vec<u16>>> { std.sync.Shared.new_mutex(statuses.clone()) }
+fn drop_queue(move left: std.sync.Shared<std.sync.Mutex<Vec<u16>>>) { std.sync.Shared.release_mutex(move left) }
+
+/// Answers with these statuses, the last one first.
+layer Answers(statuses: Vec<u16>): Payments {
+    let left: std.sync.Shared<std.sync.Mutex<Vec<u16>>> = queued(statuses)
+    defer drop_queue(move left)
+    fn charge(order: u64) -> u16 { std.sync.Shared.with_mutex(left, { mut v => v.pop() ?? 200 }) }
+}
+
+layer Echo: bloodmq.Handler {
+    fn handle(job: bloodmq.Job) -> bloodmq.Outcome { if job.name == "bad" { .Fail("no") } else { .Complete(job.data.clone()) } }
+}
+
+fn invoice() -> Invoice { Invoice { order: 7, email: "ada@example.com" } }
+
+test "a payment is put off, held back, tried again, and made (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Answers([200, 500, 429, 409]), Charge } {
+        let q = bloodmq.Queue.new("payments")?
+        let id = q.add(bloodmq.NewJob.of("charge", invoice()).with(bloodmq.JobOptions { attempts: 2 }))?.id()
+        work_for(q, patient(), 120_000)?
+        let .Some(job) = q.get(id)? else { fail bloodmq.Error.JobNotFound }
+        assert job.result == .Some("{\"paid\":true}")
+        // Only the 500 and the 200 used an attempt.
+        assert job.attempts_made == 2
+        assert job.attempts_started == 4
+    }
+}
+
+test "a declined card is not charged again (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Answers([402]), Charge } {
+        let q = bloodmq.Queue.new("payments")?
+        let id = q.add(bloodmq.NewJob.of("charge", invoice()).with(bloodmq.JobOptions { attempts: 5 }))?.id()
+        work_for(q, patient(), 60_000)?
+        assert q.state(id)? == .Some(bloodmq.JobState.Failed)
+        let .Some(job) = q.get(id)? else { fail bloodmq.Error.JobNotFound }
+        assert job.attempts_made == 1
+    }
+}
+
+test "jobs are added as docs/jobs.md says (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Echo } {
+        let q = bloodmq.Queue.new("office")?
+        assert bill(q, invoice())? is .Created(_)
+        assert remind_tomorrow(q, invoice())? == bloodmq.Added.Created("reminder-7")
+        assert remind_tomorrow(q, invoice())? == bloodmq.Added.Duplicate("reminder-7")
+        let _ = reindex(q, 1, "first")?
+        let last = reindex(q, 1, "second")?.id()
+        assert q.counts()?.delayed == 2
+        assert q.get(last)?.map({ move j => j.data.clone() }) == .Some("\"second\"")
+        assert bill_all(q, [invoice(), invoice()])?.len() == 2
+        assert q.counts()?.waiting == 3
+        let _ = q.add(bloodmq.NewJob.of("bad", "x").with(bloodmq.JobOptions { id: "bad" }))?
+        work_for(q, patient(), 10_000)?
+        assert q.counts()? == bloodmq.Counts { completed: 4, delayed: 1, failed: 1 }
+        assert failures(q)? == ["bad: no"]
+        q.retry_all()?
+        assert q.counts()?.waiting == 1
+    }
+}
+
+test "schedules run as docs/schedules.md says (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Echo } {
+        let q = bloodmq.Queue.new("office")?
+        plan(q)?
+        plan(q)?
+        assert q.schedules(0, 10)?.len() == 2
+        work_for(q, patient(), 3_600_000)?
+        // At the start, and then every 15 minutes.
+        assert q.counts()?.completed >= 4
+    }
+}
+
+test "runs that were missed do not pile up (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Echo } {
+        let q = bloodmq.Queue.new("office")?
+        plan(q)?
+        // Twelve runs of "sync" come and go while no worker is there.
+        let _ = try std.tasks.sleep(std.time.millis(3 * 3_600_000))
+        work_for(q, patient(), 1_000)?
+        assert q.counts()?.completed == 1
+    }
+}
+
+test "a film is joined from its parts (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Echo } {
+        let (parts, join) = (bloodmq.Queue.new("render")?, bloodmq.Queue.new("join")?)
+        let film = render(parts, join, "film", ["a", "b"])?
+        assert join.state(film.id)? == .Some(bloodmq.JobState.WaitingChildren)
+        work_for(parts, patient(), 10_000)?
+        assert join.state(film.id)? == .Some(bloodmq.JobState.Waiting)
+        let files = finished_parts(join, film.id)?
+        files.sort()
+        assert files == ["a", "b"]
+    }
+}
+
+test "a long computation finishes when nothing stops it (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Count } {
+        let q = bloodmq.Queue.new("office")?
+        let id = q.add(bloodmq.NewJob.of("count", 30_000u64))?.id()
+        work_for(q, bloodmq.WorkerConfig {}, 1_000)?
+        assert q.get(id)?.and_then({ move j => j.result.clone() }) == .Some("89995")
+    }
+}
+
+test "an order and its job are committed together (sqlite)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.sim.Memory, sql.sqlite.Memory } {
+        sql.exec_script("${bloodmq.outbox.create_table_sql(sql.Db.dialect())}; CREATE TABLE orders (id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let q = bloodmq.Queue.new("office")?
+        let id = place_order(q, invoice())?
+        // The order exists already, so this transaction fails and takes its job with it.
+        let again: Option<str> = try place_order(q, invoice())
+        assert again is .None
+        assert q.counts()?.waiting == 0
+        assert bloodmq.outbox.relay(10)? == 1
+        assert q.get(id)?.map({ move j => j.name.clone() }) == .Some("invoice")
+    }
+}

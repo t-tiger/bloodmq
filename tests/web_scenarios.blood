@@ -1,0 +1,252 @@
+/// The dashboard, seen from outside: requests go in, and answers and the queue are checked.
+namespace bloodmq.tests
+
+/// What the browser sends with an action from the dashboard's own page.
+priv const FROM_PAGE: str = "Host: jobs.test\r\nOrigin: http://jobs.test\r\nSec-Fetch-Site: same-origin\r\n"
+
+priv fn shown(q: bloodmq.Queue) -> bloodmq.ui.Config { bloodmq.ui.Config { queues: [q.name()] } }
+
+priv fn send(config: bloodmq.ui.Config, access: bloodmq.ui.Access, method: http.Method, target: str, headers: str, body: str) -> (u16, str) needs { bloodmq.Store, std.sys.Clock } {
+    let r = provide { bloodmq.ui.Gate.Everyone(access), bloodmq.ui.Dashboard(config) } { http.call(method, target, headers, body) }
+    let text = match r.body {
+        .Text(t) => t.clone()
+        _ => ""
+    }
+    (r.status, text)
+}
+
+/// The value at a path such as `jobs.0.id`, as JSON, or "" when there is none.
+priv fn pick(text: str, path: str) -> str {
+    let v = std.json.Value.parse(text) ?? return ""
+    for step in path.split(".") {
+        let next: Option<std.json.Value> = match v {
+            .List { items } => {
+                let i = std.num.parse_u64(step) ?? items.len()
+                if i < items.len() { .Some(items[i].clone()) } else { .None }
+            }
+            _ => v.get_view(step).map({ move x => x.to_owned() })
+        }
+        v = next ?? return ""
+    }
+    v.encode()
+}
+
+/// Reads as the owner of the queue, and returns the value at `path`.
+priv fn see(q: bloodmq.Queue, target: str, path: str) -> str needs { bloodmq.Store, std.sys.Clock } {
+    let (status, text) = send(shown(q), .Read, .Get, target, "", "")
+    if status == 200 { pick(text, path) } else { "status $status" }
+}
+
+priv fn press(q: bloodmq.Queue, action: str, ids: [str]) -> (u16, str) needs { bloodmq.Store, std.sys.Clock } {
+    let list: Vec<str> = []
+    for id in ids { list.push("\"$id\"") }
+    send(shown(q), .Write, .Post, "/api/act", FROM_PAGE, "{\"queue\":\"${q.name()}\",\"action\":\"$action\",\"ids\":[${std.text.join(list, ",")}]}")
+}
+
+priv fn payload_job(id: str, data: str, options: bloodmq.JobOptions) -> bloodmq.NewJob {
+    let j = bloodmq.NewJob { name: "import", data: data.clone(), options: options.clone() }
+    j.options.id = id.clone()
+    j
+}
+
+/// WEB-01 the overview has the counts and the paused state of every queue
+pub fn web_overview(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(named("a", bloodmq.JobOptions {}))?
+    let _ = q.add(named("b", bloodmq.JobOptions { delay_ms: 60_000 }))?
+    assert see(q, "/api/queues", "queues.0.name") == "\"${q.name()}\""
+    assert see(q, "/api/queues", "queues.0.paused") == "false"
+    assert see(q, "/api/queues", "queues.0.counts.waiting") == "1"
+    assert see(q, "/api/queues", "queues.0.counts.delayed") == "1"
+    assert see(q, "/api/queues", "queues.0.counts.failed") == "0"
+    q.pause()?
+    assert see(q, "/api/queues", "queues.0.paused") == "true"
+    // Without a list of names, the queues are found in Redis.
+    let (status, all) = send(bloodmq.ui.Config {}, .Read, .Get, "/api/queues", "", "")
+    assert status == 200
+    assert all.contains("\"name\":\"${q.name()}\"")
+}
+
+/// WEB-01 a queue with damaged keys does not hide the others
+pub fn web_damaged(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let bad = bloodmq.Queue.new("${q.name()}-bad")?
+    bad.pause()?
+    let _ = admin(["SET", bad.key("wait"), "x"])?
+    let _ = q.add(named("a", bloodmq.JobOptions {}))?
+    let (status, text) = send(bloodmq.ui.Config { queues: [bad.name(), q.name()] }, .Read, .Get, "/api/queues", "", "")
+    assert status == 200
+    assert pick(text, "queues.0.readable") == "false"
+    assert pick(text, "queues.1.readable") == "true"
+    assert pick(text, "queues.1.counts.waiting") == "1"
+}
+
+/// WEB-02 jobs are listed in pages, and found by id, by name and by payload
+pub fn web_lists(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    for i in 0..5 { let _ = q.add(payload_job("job-$i", "{\"customer\":\"Customer $i\"}", bloodmq.JobOptions {}))? }
+    let _ = q.add(named("later", bloodmq.JobOptions { delay_ms: 60_000 }))?
+    let base = "/api/jobs?queue=${q.name()}"
+    assert see(q, "$base&state=waiting&limit=2", "total") == "5"
+    assert see(q, "$base&state=waiting&limit=2", "jobs.1.id") == "\"job-1\""
+    assert see(q, "$base&state=waiting&limit=2", "jobs.2.id") == ""
+    assert see(q, "$base&state=waiting&limit=2&offset=4", "jobs.0.id") == "\"job-4\""
+    // By payload, whatever the case. By name. By an exact id, even in another state.
+    assert see(q, "$base&state=waiting&text=customer+3", "jobs.0.id") == "\"job-3\""
+    assert see(q, "$base&state=waiting&text=customer%203", "total") == "1"
+    assert see(q, "$base&state=waiting&text=IMPORT", "total") == "5"
+    assert see(q, "$base&state=waiting&text=later", "jobs.0.state") == "\"delayed\""
+    assert see(q, "$base&state=waiting&text=nothing", "total") == "0"
+    assert see(q, "$base&state=waiting&text=nothing", "complete") == "true"
+    assert see(q, "$base&state=sleeping", "total") == "status 400"
+    // A delayed job says when it is due.
+    let due = std.num.parse_u64(see(q, "$base&state=delayed", "jobs.0.due")) ?? 0
+    assert due > clock_ms() + 50_000 && due <= clock_ms() + 60_000
+}
+
+/// WEB-03 a job page has the payload, the options, the attempts, the times and the failure
+pub fn web_job(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(job("bad", ["fail:first", "fail:second"]).with(bloodmq.JobOptions { id: "bad", attempts: 2 }))?
+    let _ = q.add(job("good", ["ok:{\"n\":7}"]).with(bloodmq.JobOptions { id: "good" }))?
+    work_until(q, quick(), 2)?
+    let at = "/api/job?queue=${q.name()}&id=bad"
+    assert see(q, at, "state") == "\"failed\""
+    assert see(q, at, "data.0") == "\"fail:first\""
+    assert see(q, at, "options.attempts") == "2"
+    assert see(q, at, "attemptsMade") == "2"
+    assert see(q, at, "fullReason") == "\"second\""
+    assert see(q, at, "traces.0").contains("first")
+    // Virtual time starts at zero, so a missing time must not read as one.
+    let added = std.num.parse_u64(see(q, at, "added")) ?? 9_999_999_999_999
+    let started = std.num.parse_u64(see(q, at, "started")) ?? 0
+    let finished = std.num.parse_u64(see(q, at, "finished")) ?? 0
+    assert see(q, at, "started") != "null" && see(q, at, "finished") != "null"
+    assert added <= started && started <= finished
+    assert see(q, "/api/job?queue=${q.name()}&id=good", "result.n") == "7"
+    assert see(q, "/api/job?queue=${q.name()}&id=nobody", "id") == "status 404"
+    assert see(q, "/api/job?queue=${q.name()}&id=meta", "id") == "status 404"
+}
+
+/// WEB-04 jobs are retried, promoted and removed, and each refusal is reported
+pub fn web_actions(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    for id in ["f1", "f2", "f3"] { let _ = q.add(job(id, ["fail:no", "ok:1"]).with(bloodmq.JobOptions { id: id.clone() }))? }
+    for id in ["d1", "d2"] { let _ = q.add(named(id, bloodmq.JobOptions { delay_ms: 60_000 }))? }
+    work_until(q, quick(), 3)?
+    let (status, answer) = press(q, "retry", ["f1", "f2", "d1", "nobody"])
+    assert status == 200
+    assert pick(answer, "done") == "2"
+    assert pick(answer, "failures.0.id") == "\"d1\""
+    assert pick(answer, "failures.1.id") == "\"nobody\""
+    assert q.counts()? == bloodmq.Counts { waiting: 2, failed: 1, delayed: 2 }
+    assert pick(press(q, "promote", ["d1"]).1, "done") == "1"
+    assert pick(press(q, "remove", ["d2", "f3"]).1, "done") == "2"
+    assert q.counts()? == bloodmq.Counts { waiting: 3 }
+    assert pick(press(q, "explode", ["d1"]).1, "done") == "0"
+    assert q.counts()? == bloodmq.Counts { waiting: 3 }
+}
+
+/// WEB-05 a queue is paused and resumed, and its failed jobs are retried together
+pub fn web_queue_actions(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    for i in 0..3 { let _ = q.add(job("j$i", ["fail:no", "ok:1"]))? }
+    work_until(q, quick(), 3)?
+    assert press(q, "pause", []).0 == 200
+    assert q.is_paused()?
+    assert press(q, "resume", []).0 == 200
+    assert !q.is_paused()?
+    assert press(q, "retry-failed", []).0 == 200
+    assert q.counts()? == bloodmq.Counts { waiting: 3 }
+}
+
+/// WEB-06 schedulers are listed with their next run, and removed
+pub fn web_schedulers(q: bloodmq.Queue) needs { bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    q.upsert_schedule(bloodmq.Schedule { id: "nightly", cadence: .Cron { pattern: "30 2 * * *", zone: "Asia/Tokyo" }, job: job("report", ["ok:1"]) })?
+    let at = "/api/schedules?queue=${q.name()}"
+    assert see(q, at, "schedules.0.id") == "\"nightly\""
+    assert see(q, at, "schedules.0.pattern") == "\"30 2 * * *\""
+    assert see(q, at, "schedules.0.zone") == "\"Asia/Tokyo\""
+    let next = std.num.parse_u64(see(q, at, "schedules.0.next")) ?? 0
+    assert next > clock_ms() && next <= clock_ms() + 86_400_000
+    assert pick(press(q, "remove-schedule", ["nightly"]).1, "done") == "1"
+    assert see(q, at, "schedules.0.id") == ""
+    assert pick(press(q, "remove-schedule", ["nightly"]).1, "done") == "0"
+}
+
+/// WEB-07 a flow is answered as a tree, whichever of its jobs is asked for
+pub fn web_flow(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { bloodmq.Error } {
+    let hidden = bloodmq.Queue.new("${q.name()}-other")?
+    let inner = bloodmq.Child {
+        flow: bloodmq.Flow { queue: q.clone(), job: job("inner", ["ok:2"]).with(bloodmq.JobOptions { id: "inner" }), children: [leaf(q, "deep", "ok:3", .FailParent)] }
+        on_failure: .FailParent
+    }
+    let _ = bloodmq.add_flow(parent(q, [inner, leaf(hidden, "far", "ok:4", .FailParent)]))?
+    for id in ["parent", "inner", "deep"] {
+        let at = "/api/flow?queue=${q.name()}&id=$id"
+        assert see(q, at, "id") == "\"parent\""
+        assert see(q, at, "state") == "\"waiting-children\""
+        let (first, second) = if see(q, at, "children.0.id") == "\"inner\"" { ("children.0", "children.1") } else { ("children.1", "children.0") }
+        assert see(q, at, "$first.children.0.id") == "\"deep\""
+        assert see(q, at, "$first.children.0.state") == "\"waiting\""
+        // The other queue is not one that this dashboard shows, so its job is not described.
+        assert see(q, at, "$second.shown") == "false"
+        assert see(q, at, "$second.name") == ""
+    }
+}
+
+/// WEB-08 without access nothing is served, and with Read no action is accepted
+pub fn web_access(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(named("a", bloodmq.JobOptions {}))?
+    let name = q.name()
+    let pages = ["/", "/app.js", "/app.css", "/api/queues", "/api/jobs?queue=$name&state=waiting", "/api/job?queue=$name&id=a", "/api/flow?queue=$name&id=a", "/api/schedules?queue=$name"]
+    for page in pages {
+        assert send(shown(q), .None, .Get, page, "", "").0 == 403
+        assert send(shown(q), .Read, .Get, page, "", "").0 == 200
+    }
+    let body = "{\"queue\":\"$name\",\"action\":\"remove\",\"ids\":[\"a\"]}"
+    assert send(shown(q), .None, .Post, "/api/act", FROM_PAGE, body).0 == 403
+    assert send(shown(q), .Read, .Post, "/api/act", FROM_PAGE, body).0 == 403
+    assert q.get("a")? is .Some(_)
+    assert see(q, "/api/queues", "write") == "false"
+    assert pick(send(shown(q), .Write, .Get, "/api/queues", "", "").1, "write") == "true"
+    // A queue that the program did not name stays out of reach.
+    let other = bloodmq.ui.Config { queues: ["another"] }
+    assert send(other, .Write, .Get, "/api/job?queue=$name&id=a", "", "").0 == 404
+    assert send(other, .Write, .Post, "/api/act", FROM_PAGE, body).0 == 404
+    assert send(shown(q), .Write, .Post, "/api/act", FROM_PAGE, body).0 == 200
+    assert q.get("a")? is .None
+}
+
+/// WEB-09 hidden fields never leave the server, and a search does not find them
+pub fn web_redaction(q: bloodmq.Queue) needs { bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let data = "{\"mail\":\"a@example.com\",\"list\":[{\"Access-Token\":\"s3cr3t-1\"}],\"password\":{\"old\":\"s3cr3t-2\"},\"raw\":\"{\\\"apiKey\\\":\\\"s3cr3t-3\\\"}\",\"city\":\"Oslo\"}"
+    let _ = q.add(payload_job("a", data, bloodmq.JobOptions { delay_ms: 60_000 }))?
+    q.upsert_schedule(bloodmq.Schedule { id: "s", cadence: .Every(60_000), job: bloodmq.NewJob { name: "import", data: data.clone() } })?
+    let config = bloodmq.ui.Config { queues: [q.name()], redact: ["mail", "accessToken", "password", "api_key"] }
+    for page in ["/api/jobs?queue=${q.name()}&state=delayed", "/api/job?queue=${q.name()}&id=a", "/api/schedules?queue=${q.name()}", "/api/jobs?queue=${q.name()}&state=delayed&text=a"] {
+        let (status, text) = send(config, .Write, .Get, page, "", "")
+        assert status == 200
+        assert !text.contains("s3cr3t") && !text.contains("a@example.com")
+        assert text.contains("[redacted]") && text.contains("Oslo")
+    }
+    for secret in ["s3cr3t-1", "s3cr3t-2", "s3cr3t-3", "example.com"] {
+        assert pick(send(config, .Write, .Get, "/api/jobs?queue=${q.name()}&state=delayed&text=$secret", "", "").1, "total") == "0"
+    }
+}
+
+/// WEB-10 an action from another site is refused, and the pages allow no foreign script
+pub fn web_same_origin(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(payload_job("a", "\"<script>alert(1)</script>\"", bloodmq.JobOptions {}))?
+    let body = "{\"queue\":\"${q.name()}\",\"action\":\"remove\",\"ids\":[\"a\"]}"
+    let foreign = [
+        ""
+        "Host: jobs.test\r\n"
+        "Host: jobs.test\r\nOrigin: http://evil.test\r\n"
+        "Host: jobs.test\r\nOrigin: null\r\n"
+        "Host: jobs.test\r\nOrigin: http://jobs.test.evil.test\r\n"
+        "Host: jobs.test\r\nOrigin: http://jobs.test\r\nSec-Fetch-Site: cross-site\r\n"
+        "Host: jobs.test\r\nOrigin: http://jobs.test\r\nSec-Fetch-Site: same-site\r\n"
+    ]
+    for headers in foreign { assert send(shown(q), .Write, .Post, "/api/act", headers, body).0 == 403 }
+    assert q.get("a")? is .Some(_)
+    // An older browser sends no Sec-Fetch-Site.
+    assert send(shown(q), .Write, .Post, "/api/act", "Host: jobs.test\r\nOrigin: https://jobs.test\r\n", body).0 == 200
+    let r = provide { bloodmq.ui.Gate.Everyone(bloodmq.ui.Access.Read), bloodmq.ui.Dashboard(shown(q)) } { http.call(.Get, "/") }
+    let policy = r.headers
+    assert policy.contains("default-src 'none'") && policy.contains("script-src 'self'") && policy.contains("frame-ancestors 'none'") && !policy.contains("unsafe")
+}

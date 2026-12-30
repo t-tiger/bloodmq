@@ -1,0 +1,15 @@
+/// The code in docs/transactions.md.
+namespace bloodmq.guide
+
+/// The order and its job are both there after the commit, or neither is.
+fn place_order(q: bloodmq.Queue, invoice: Invoice) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { bloodmq.Error, sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"INSERT INTO orders (id, email) VALUES (${invoice.order.to_i64()}, ${invoice.email})")?
+        bloodmq.outbox.record(tx, q, bloodmq.NewJob.of("invoice", invoice))?
+    })?
+}
+
+/// Moves recorded jobs to their queues until `stop` is cancelled. Run it next to a worker.
+fn relay(stop: std.tasks.CancelSource) needs { bloodmq.Store, sql.Db, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    bloodmq.outbox.run(bloodmq.outbox.Config { idle_ms: 200 }, stop)
+}

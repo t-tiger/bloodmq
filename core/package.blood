@@ -1,0 +1,10 @@
+Package {
+    name: "bloodmq"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Scheduler]
+    deps: [
+        Dep { name: "msgpack", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+    ]
+}

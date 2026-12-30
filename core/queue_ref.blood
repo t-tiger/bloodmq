@@ -1,0 +1,51 @@
+namespace bloodmq
+
+/// The address of a queue. Making one does not contact Redis.
+@derive(Eq, Show)
+pub struct Queue {
+    priv prefix_: str
+    priv name_: str
+    priv max_payload_bytes: u64 = DEFAULT_MAX_PAYLOAD_BYTES
+}
+
+/// Largest payload that a queue accepts, unless `Queue.with_max_payload` changes it.
+pub const DEFAULT_MAX_PAYLOAD_BYTES: u64 = 1_048_576
+
+/// A queue under the peer's default prefix, `bull`.
+pub fn Queue.new(name: str) -> Queue fails { Error } { Queue.with_prefix("bull", name)? }
+
+pub fn Queue.with_prefix(prefix: str, name: str) -> Queue fails { Error } {
+    if name.len() == 0 { fail .Invalid("a queue name must not be empty") }
+    if name.contains(":") { fail .Invalid("a queue name must not contain ':'") }
+    if prefix.len() == 0 { fail .Invalid("a prefix must not be empty") }
+    Queue { prefix_: prefix.clone(), name_: name.clone() }
+}
+
+/// The same queue, accepting payloads of up to `bytes`.
+pub fn Queue.with_max_payload(q: Queue, bytes: u64) -> Queue { Queue { max_payload_bytes: bytes, ..q.clone() } }
+
+pub fn Queue.name(q: Queue) -> str { q.name_.clone() }
+pub fn Queue.prefix(q: Queue) -> str { q.prefix_.clone() }
+
+/// `<prefix>:<name>`, the form in which jobs refer to a parent's queue.
+pub fn Queue.qualified(q: Queue) -> str { "${q.prefix_}:${q.name_}" }
+
+/// The Redis key of one part of the queue, or of a job when `part` is its id.
+pub fn Queue.key(q: Queue, part: str) -> str { "${q.prefix_}:${q.name_}:$part" }
+
+priv fn keys_of(q: Queue, parts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts { out.push(q.key(p)) }
+    out
+}
+
+/// Parts of a queue that share the key space with job ids.
+priv const RESERVED: [str; 19] = [
+    "active", "wait", "waiting-children", "paused", "id", "delayed", "prioritized", "stalled-check", "completed", "failed", "stalled"
+    "repeat", "limiter", "meta", "events", "pc", "marker", "de", "priority"
+]
+
+priv fn is_reserved(id: str) -> bool {
+    for r in RESERVED { if r == id { return true } }
+    false
+}

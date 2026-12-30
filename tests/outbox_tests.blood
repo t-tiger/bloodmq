@@ -1,0 +1,169 @@
+/// The outbox on SQLite with the in-memory store, and on PostgreSQL with Redis.
+namespace bloodmq.tests
+
+/// A PostgreSQL server that `tools/test.mjs` starts. Never a server in use.
+priv const TEST_PG: str = "postgres://postgres@127.0.0.1:26432/postgres?sslmode=disable"
+
+/// Does what it is asked, and then loses the answer, as when a relay dies right after adding.
+layer AnswerLost: bloodmq.Store needs { bloodmq.Store } {
+    fn batch(calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> fails { bloodmq.StoreError } {
+        let _ = bloodmq.Store.batch(calls, atomic)?
+        fail .Timeout
+    }
+    ..
+}
+
+/// Never reaches Redis.
+layer StoreDown: bloodmq.Store needs { bloodmq.Store } {
+    fn batch(calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> fails { bloodmq.StoreError } { fail .Unavailable("down") }
+    ..
+}
+
+/// Loses every transaction at its end, as when a relay dies right before the commit.
+layer CommitLost: sql.Db needs { sql.Db } {
+    fn commit(tx_id: u64) fails { sql.Error } {
+        sql.Db.rollback(tx_id)?
+        fail .Connection
+    }
+    ..
+}
+
+priv fn prepare() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("${bloodmq.outbox.create_table_sql(sql.Db.dialect())}; CREATE TABLE IF NOT EXISTS orders (id TEXT NOT NULL); DELETE FROM orders; DELETE FROM bloodmq_outbox")?
+}
+
+priv fn recorded() -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM bloodmq_outbox".scalar<i64>()? }
+
+/// Writes an order and its job, and then goes on or changes its mind.
+priv fn place_order(q: bloodmq.Queue, id: str, sure: bool) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { bloodmq.Error, sql.Error } {
+    sql.tx_write({ mut tx =>
+        let _ = tx.exec(sql"INSERT INTO orders (id) VALUES ($id)")?
+        let made = bloodmq.outbox.record(tx, q, job(id, ["ok:1"]))?
+        if !sure { fail bloodmq.Error.WrongState }
+        made
+    })?
+}
+
+priv fn commit_decides(q: bloodmq.Queue) needs { bloodmq.Store, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { bloodmq.Error, sql.Error } {
+    prepare()?
+    let id = place_order(q, "first", true)?
+    let regret: Option<str> = try place_order(q, "second", false)
+    assert regret is .None
+    assert sql"SELECT count(*) FROM orders".scalar<i64>()? == 1
+    // Nothing reaches the queue before a relay runs.
+    assert q.counts()? == bloodmq.Counts {}
+    assert bloodmq.outbox.relay(10)? == 1
+    assert q.ids(.Waiting, 0, 9)? == [id.clone()]
+    assert must_get(q, id)?.name == "first"
+    assert must_get(q, id)?.data == "[\"ok:1\"]"
+    assert recorded()? == 0
+    assert bloodmq.outbox.relay(10)? == 0
+}
+
+priv fn survives_crashes(q: bloodmq.Queue) needs { bloodmq.Store, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { bloodmq.Error, sql.Error } {
+    prepare()?
+    let ids: Vec<str> = []
+    for name in ["a", "b", "c"] { ids.push(place_order(q, name, true)?) }
+    // Before anything was added.
+    let one: Option<u64> = provide { StoreDown } { try bloodmq.outbox.relay(10) }
+    assert one is .None && recorded()? == 3 && q.counts()?.waiting == 0
+    // After the jobs were added, and before their rows were deleted.
+    let two: Option<u64> = provide { AnswerLost } { try bloodmq.outbox.relay(10) }
+    assert two is .None && recorded()? == 3 && q.counts()?.waiting == 3
+    // After the rows were deleted, and before the commit.
+    let three: Option<u64> = provide { CommitLost } { try bloodmq.outbox.relay(10) }
+    assert three is .None && recorded()? == 3 && q.counts()?.waiting == 3
+    assert bloodmq.outbox.relay(2)? == 2
+    assert bloodmq.outbox.relay(2)? == 1
+    assert recorded()? == 0
+    assert q.ids(.Waiting, 0, 9)? == ids
+}
+
+priv fn record_alone(q: bloodmq.Queue, options: bloodmq.JobOptions) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { bloodmq.Error, sql.Error } {
+    sql.tx_write({ mut tx => bloodmq.outbox.record(tx, q, job("x", ["ok:1"]).with(options))? })?
+}
+
+priv fn keeps_options(q: bloodmq.Queue) needs { bloodmq.Store, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { bloodmq.Error, sql.Error } {
+    prepare()?
+    let options = bloodmq.JobOptions { id: "mine", delay_ms: 60_000, attempts: 7, backoff: .Exponential { delay_ms: 500, jitter: 0.5 }, dedup: .Some(bloodmq.Dedup { id: "d", ttl_ms: 5_000 }), keep_failed: .Some(bloodmq.Keep.Recent { age_s: 9, count: 8 }) }
+    let made = record_alone(q, options)?
+    assert made == "mine"
+    // The same job, recorded as if ten seconds ago.
+    let _ = sql"UPDATE bloodmq_outbox SET recorded_ms = recorded_ms - 10000".exec()?
+    assert bloodmq.outbox.relay(10)? == 1
+    let direct = bloodmq.Queue.new("${q.name()}-direct")?
+    let _ = direct.add(job("x", ["ok:1"]).with(options))?
+    let relayed = must_get(q, "mine")?
+    assert relayed.delay_ms > 45_000 && relayed.delay_ms <= 50_000
+    assert relayed.options.replace("${relayed.delay_ms}", "60000") == must_get(direct, "mine")?.options
+    // What the queue would refuse is refused before it is recorded.
+    for bad in [bloodmq.JobOptions { id: "wait" }, bloodmq.JobOptions { attempts: 0 }, bloodmq.JobOptions { keep_completed: .Some(bloodmq.Keep.None) }] {
+        let refused: Option<str> = try record_alone(q, bad)
+        assert refused is .None
+    }
+    assert recorded()? == 0
+}
+
+priv fn relay_all() -> u64 needs { bloodmq.Store, sql.Db, std.sys.Clock } fails { bloodmq.Error } {
+    let total: u64 = 0
+    while true {
+        let n = bloodmq.outbox.relay(7) ?? fail .Invalid("a relay failed")
+        if n == 0 { break }
+        total += n
+    }
+    total
+}
+
+test "OUT-01 a recorded job is added only if its transaction commits (sqlite)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.sim.Memory, sql.sqlite.Memory } { commit_decides(fresh_queue()?)? }
+}
+
+test "OUT-01 a recorded job keeps its options, and its delay runs from the recording (sqlite)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.sim.Memory, sql.sqlite.Memory } { keeps_options(fresh_queue()?)? }
+}
+
+test "OUT-02 a relay that stops at any point loses no job and adds none twice (sqlite)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.sim.Memory, sql.sqlite.Memory } { survives_crashes(fresh_queue()?)? }
+}
+
+test "OUT-01, OUT-02 the outbox works on PostgreSQL, with relays side by side (postgres)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.redis.Server(test_config()), sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(TEST_PG)?)) } {
+        commit_decides(fresh_queue()?)?
+        survives_crashes(fresh_queue()?)?
+        keeps_options(fresh_queue()?)?
+        // Four relays share 200 jobs.
+        let q = fresh_queue()?
+        for i in 0..200 { let _ = place_order(q, "job-$i", true)? }
+        let (a, b, c, d) = scope {
+            let one = fork { relay_all()? }
+            let two = fork { relay_all()? }
+            let three = fork { relay_all()? }
+            let four = try relay_all()
+            (std.tasks.Task.join(move one), std.tasks.Task.join(move two), std.tasks.Task.join(move three), four)
+        }
+        let total = a? + b? + c? + d?
+        assert total == 200
+        assert q.counts()?.waiting == 200
+        assert recorded()? == 0
+    }
+}
+
+test "OUT-01 a running relay moves jobs soon after the commit, and stops when asked (sqlite)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.sim.Memory, sql.sqlite.Memory, std.Log.Null } {
+        prepare()?
+        let q = fresh_queue()?
+        let stop = std.tasks.CancelSource.new()
+        let seen = scope {
+            let relay = fork { bloodmq.outbox.run(bloodmq.outbox.Config { idle_ms: 20 }, stop) }
+            let placed: Option<str> = try place_order(q, "first", true)
+            let give_up = clock_ms() + 5_000
+            while (q.counts() ?? bloodmq.Counts {}).waiting == 0 && clock_ms() < give_up { nap(10) }
+            stop.cancel()
+            std.tasks.Task.join(move relay)
+            placed
+        }
+        std.tasks.CancelSource.close(move stop)
+        assert q.ids(.Waiting, 0, 9)? == [seen ?? "nothing was recorded"]
+        assert recorded()? == 0
+    }
+}

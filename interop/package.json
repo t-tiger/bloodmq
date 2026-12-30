@@ -1,0 +1,8 @@
+{
+  "name": "bloodmq-interop",
+  "private": true,
+  "description": "Test-only harness that runs the reference BullMQ against bloodmq.",
+  "license": "MIT",
+  "type": "module",
+  "dependencies": { "bullmq": "6.9.3", "ioredis": "6.2.0" }
+}

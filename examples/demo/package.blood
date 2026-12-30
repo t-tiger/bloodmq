@@ -1,0 +1,12 @@
+Package {
+    name: "bloodmq.demo"
+    version: "0.1.0"
+    entry: "bloodmq.demo.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "bloodmq", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "bloodmq.redis", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodmq.ui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,94 @@
+namespace bloodmq.tests
+
+priv fn tick(id: str, cadence: bloodmq.Cadence) -> bloodmq.Schedule { bloodmq.Schedule { id: id.clone(), cadence: cadence.clone(), job: job("tick", ["ok:1"]) } }
+
+/// Runs a worker for `ms`.
+priv fn work_for(q: bloodmq.Queue, config: bloodmq.WorkerConfig, ms: u64) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    let stop = std.tasks.CancelSource.new()
+    let ended = scope {
+        let worker = fork { q.work(config, stop)? }
+        nap(ms)
+        stop.cancel()
+        std.tasks.Task.join(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+}
+
+/// SCH-01 upserting an unchanged scheduler adds no run
+pub fn upserts(q: bloodmq.Queue) needs { bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.test.Asserts, std.tasks.Tasks } fails { bloodmq.Error } {
+    let hourly = tick("hourly", .Every(3_600_000))
+    let nightly = tick("nightly", .Cron { pattern: "0 3 * * *", zone: "Asia/Tokyo" })
+    let first = q.upsert_schedule(hourly)?
+    assert first is .Some(_)
+    let night = q.upsert_schedule(nightly)?
+    let before = q.counts()?
+    nap(30)
+    assert q.upsert_schedule(hourly)? == first
+    assert q.upsert_schedule(nightly)? == night
+    assert q.counts()? == before
+    let kept = q.schedules(0, 10)?
+    assert kept.len() == 2
+    // A changed one replaces the waiting run instead of adding to it.
+    let _ = q.upsert_schedule(tick("nightly", .Cron { pattern: "30 4 * * *", zone: "UTC" }))?
+    assert q.counts()? == before
+    assert q.get_schedule("nightly")?.map({ move s => s.cadence }) == .Some(bloodmq.Cadence.Cron { pattern: "30 4 * * *", zone: "UTC" })
+}
+
+/// SCH-02 a fixed interval runs at that interval, also when a run fails or takes long
+pub fn intervals(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let s = bloodmq.Schedule { id: "beat", cadence: .Every(300), job: job("tick", ["sleep:100 fail:no"]) }
+    let _ = q.upsert_schedule(s)?
+    work_for(q, quick(), 1_700)?
+    let runs = Journal.runs()
+    assert runs.len() >= 5
+    assert runs.len() <= 7
+    for i in 2..runs.len() {
+        let gap = runs[i].from_ms - runs[i - 1].from_ms
+        assert gap > 200
+        assert gap < 400
+    }
+    assert q.counts()?.failed == runs.len()
+}
+
+/// SCH-02 a scheduler stops at its limit
+pub fn limited_runs(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.upsert_schedule(bloodmq.Schedule { limit: .Some(3), ..tick("three", .Every(100)) })?
+    work_for(q, quick(), 900)?
+    assert count_runs("tick") == 3
+    assert q.counts()? == bloodmq.Counts { completed: 3 }
+}
+
+/// SCH-03 a cron pattern with seconds fires on time
+pub fn cron_fires(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.upsert_schedule(tick("each-second", .Cron { pattern: "* * * * * *", zone: "UTC" }))?
+    // With this idle wait, a worker that did not wait for the time of the next run would miss runs.
+    work_for(q, bloodmq.WorkerConfig { idle_wait_ms: 3_000, ..quick() }, 3_600)?
+    let runs = Journal.runs()
+    assert runs.len() >= 3
+    assert runs.len() <= 4
+    // Redis itself ends a wait up to 100 ms late, and a busy machine adds to that.
+    for r in runs { assert r.from_ms % 1_000 < 500 }
+}
+
+/// SCH-05 schedulers can be read, listed and removed
+pub fn manages(q: bloodmq.Queue) needs { bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.upsert_schedule(tick("a", .Every(60_000)))?
+    let _ = q.upsert_schedule(bloodmq.Schedule { limit: .Some(9), ..tick("b", .Cron { pattern: "@daily", zone: "Asia/Tokyo" }) })?
+    let .Some(b) = q.get_schedule("b")? else { fail .JobNotFound }
+    assert b.name == "tick"
+    assert b.limit == .Some(9)
+    assert b.data == "[\"ok:1\"]"
+    assert b.next_ms > clock_ms()
+    assert (b.next_ms + 9 * 3_600_000) % 86_400_000 == 0
+    assert q.schedules(0, 10)?.map({ s => s.id.clone() }) == ["a", "b"]
+    assert q.schedules(1, 1)?.map({ s => s.id.clone() }) == ["b"]
+    assert q.get_schedule("c")? is .None
+    // The waiting run belongs to the scheduler.
+    let run = q.ids(.Delayed, 0, 1)?
+    assert (try q.remove(run[0])) == .Err(bloodmq.Error.BelongsToScheduler)
+    assert q.remove_schedule("b")?
+    assert !q.remove_schedule("b")?
+    assert q.schedules(0, 10)?.len() == 1
+    assert q.counts()?.delayed == 0
+}

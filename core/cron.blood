@@ -1,0 +1,85 @@
+/// Cron patterns with seconds, in a time zone.
+namespace bloodmq
+
+/// A cron pattern: `minute hour day-of-month month day-of-week`, with an optional field for seconds
+/// in front. Names, lists, ranges, steps and presets such as `@daily` work. `L`, `W` and `#` do not.
+@derive(Eq)
+pub struct Cron {
+    priv seconds: u64
+    priv minutes: schedule.CronSchedule
+}
+
+pub fn Cron.parse(pattern: str) -> Cron fails { Error } {
+    let fields: Vec<str> = []
+    for f in pattern.split(" ") { if f.len() > 0 { fields.push(f.clone()) } }
+    let seconds: u64 = 1
+    let rest = pattern.clone()
+    if fields.len() == 6 {
+        seconds = seconds_mask(fields[0])?
+        rest = std.text.join(fields[1..6].to_vec(), " ")
+    }
+    // The peer also accepts `?` for a day that is not given.
+    let minutes = try { schedule.CronSchedule.parse(rest.replace("?", "*"))? } catch { e => fail .Invalid("the cron pattern '$pattern' is not supported") }
+    Cron { seconds, minutes }
+}
+
+priv fn seconds_mask(field: str) -> u64 fails { Error } {
+    let mask: u64 = 0
+    for part in field.split(",") {
+        let pieces = part.split("/")
+        let step = if pieces.len() == 2 { second_number(pieces[1])? } else { 1 }
+        if pieces.len() > 2 || step == 0 { fail .Invalid("the cron field '$field' is not valid") }
+        let ends = pieces[0].split("-")
+        let (from, to): (u64, u64) = if pieces[0] == "*" { (0, 59) } else if ends.len() == 2 { (second_number(ends[0])?, second_number(ends[1])?) } else if pieces.len() == 2 { (second_number(pieces[0])?, 59) } else { (second_number(pieces[0])?, second_number(pieces[0])?) }
+        if from > to { fail .Invalid("the cron field '$field' is not valid") }
+        let s = from
+        while s <= to { mask = mask | (1 << s); s += step }
+    }
+    mask
+}
+
+priv fn second_number(s: str) -> u64 fails { Error } {
+    let n: Option<u64> = try std.num.parse_u64(s)
+    match n {
+        .Some(v) if v < 60 => v
+        _ => fail .Invalid("'$s' is not a number of seconds")
+    }
+}
+
+/// The first time after `after_ms` that matches, in milliseconds since 1970. A time that a clock
+/// change skips moves forward by as much as the clock, and one that comes twice runs once.
+pub fn Cron.next_after(c: Cron, after_ms: u64, zone: time.TimeZone) -> Option<u64> {
+    let second_ns: i64 = 1_000_000_000
+    let minute_ns = 60 * second_ns
+    // The next whole second is the first candidate.
+    let from = (after_ms.to_i64() / 1000 + 1) * second_ns
+    let minute = from / minute_ns * minute_ns
+    let same = next_minute(c, minute - 1, zone)
+    if same == .Some(minute) {
+        for s in ((from - minute) / second_ns).to_u64()..60 {
+            if c.seconds >> s & 1 == 1 { return .Some(((minute + s.to_i64() * second_ns) / 1_000_000).to_u64()) }
+        }
+    }
+    let next = match next_minute(c, minute, zone) {
+        .Some(t) => t
+        .None => return .None
+    }
+    for s in 0..60 { if c.seconds >> s & 1 == 1 { return .Some(((next + s.to_i64() * second_ns) / 1_000_000).to_u64()) } }
+    .None
+}
+
+priv fn next_minute(c: Cron, after_ns: i64, zone: time.TimeZone) -> Option<i64> {
+    let second_ns: i64 = 1_000_000_000
+    let found = c.minutes.next_after_with_offset(after_ns, { ns => zone.offset_at(ns / 1_000_000_000).offset_secs }, .ShiftForward, .First)
+    let .Some(at) = found else { return .None }
+    // For a time that a clock change skips, `at` is the moment of the change. The time itself, read on
+    // the clock as it was before the change, is the one to use: 02:30 becomes 03:30, and not 03:00.
+    let before = zone.offset_at(at / second_ns - 1).offset_secs.to_i64()
+    let gap = zone.offset_at(at / second_ns).offset_secs.to_i64() - before
+    if gap > 0 {
+        if c.minutes.next_after_at_offset(after_ns, before) is .Some(skipped) {
+            if skipped >= at && skipped < at + gap * second_ns { return .Some(skipped) }
+        }
+    }
+    .Some(at)
+}

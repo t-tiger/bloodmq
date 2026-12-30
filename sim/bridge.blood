@@ -1,0 +1,187 @@
+/// Runs a script the way that Redis does: `redis`, `cjson` and `cmsgpack` for Lua, over `Db`.
+namespace bloodmq.sim
+
+/// Stands in front of every script, and is compiled with it.
+priv const PRELUDE: str = """
+local function lift(v)
+  if type(v) == "table" and v.err then error(v, 0) end
+  return v
+end
+redis = {
+  call = function(...) return lift(__bloodmq_redis(...)) end,
+  pcall = function(...) return __bloodmq_redis(...) end,
+}
+cjson = { encode = __bloodmq_json_encode, decode = __bloodmq_json_decode }
+cmsgpack = { unpack = __bloodmq_unpack }
+"""
+
+priv const HOST_FUNCTIONS: [str; 4] = ["__bloodmq_redis", "__bloodmq_json_encode", "__bloodmq_json_decode", "__bloodmq_unpack"]
+
+/// The text that Redis makes of a number that a script passes to a command.
+priv fn number_text(n: f64) -> str { score_text(n) }
+
+priv fn lua_text(v: lua.Value) -> str fails { lua.Error } {
+    match v {
+        .Str(b) => std.text.from_utf8_slice(b) ?? ""
+        .Num(n) => number_text(n)
+        _ => fail lua.Error.host("ERR Lua redis lib command arguments must be strings or integers")
+    }
+}
+
+/// A reply as a script sees it. Lua has no way to hold `nil` in a list, so Redis uses `false`.
+priv fn to_lua(r: bloodmq.Reply) -> lua.Value {
+    match r {
+        .Nil => .Bool(false)
+        .Int(n) => .Num(n.to_f64())
+        .Bulk(b) => .Str(b.clone())
+        .List(items) => {
+            let out: Vec<lua.Entry> = []
+            for i in 0..items.len() { out.push(lua.Entry { key: .Num((i + 1).to_f64()), value: to_lua(items[i]) }) }
+            .Table(move out)
+        }
+    }
+}
+
+/// A script's result as a reply. A list ends at its first `nil`, and a fraction is cut off.
+priv fn from_lua(v: lua.Value) -> bloodmq.Reply fails { bloodmq.StoreError } {
+    match v {
+        .Nil | .Function => .Nil
+        .Bool(b) => if b { .Int(1) } else { .Nil }
+        .Num(n) => .Int(n.to_i64())
+        .Str(b) => .Bulk(b.clone())
+        .Table(_) => {
+            if v.get_view("err") is .Some(e) { fail .Server(e.to_str() ?? "ERR") }
+            if v.get_view("ok") is .Some(s) { return text(s.to_str() ?? "OK") }
+            let out: Vec<bloodmq.Reply> = []
+            for item in list_of(v) { out.push(from_lua(item)?) }
+            .List(move out)
+        }
+    }
+}
+
+/// The values at 1, 2, 3 and so on, up to the first gap.
+priv fn list_of(v: lua.Value) -> Vec<lua.Value> {
+    let .Table(entries) = v else { return [] }
+    let slots: Vec<Option<lua.Value>> = []
+    for _ in 0..entries.len() { slots.push(.None) }
+    for e in entries {
+        if e.key is .Num(k) {
+            if k >= 1.0 && k <= entries.len().to_f64() && k == std.f64.floor(k) { slots[k.to_u64() - 1] = .Some(e.value.clone()) }
+        }
+    }
+    let out: Vec<lua.Value> = []
+    for s in slots {
+        match s {
+            .Some(x) => out.push(x.clone())
+            .None => break
+        }
+    }
+    out
+}
+
+priv fn json_to_lua(v: std.json.Value) -> lua.Value {
+    match v {
+        .Null => .Nil
+        .Bool { value } => .Bool(value)
+        .Number { .. } => .Num(v.as_f64() ?? 0.0)
+        .Str { value } => lua.Value.from_str(value)
+        .List { items } => {
+            let out: Vec<lua.Entry> = []
+            for i in 0..items.len() { out.push(lua.Entry { key: .Num((i + 1).to_f64()), value: json_to_lua(items[i]) }) }
+            .Table(move out)
+        }
+        .Object { keys, values } => {
+            let out: Vec<lua.Entry> = []
+            for i in 0..keys.len() { out.push(lua.Entry { key: lua.Value.from_str(keys[i]), value: json_to_lua(values[i]) }) }
+            .Table(move out)
+        }
+    }
+}
+
+/// Like lua-cjson, an empty table is an object, because Lua cannot tell the two apart.
+priv fn lua_to_json(v: lua.Value) -> std.json.Value {
+    match v {
+        .Nil | .Function => .Null
+        .Bool(b) => .Bool { value: b }
+        .Num(n) => if n == std.f64.floor(n) && std.f64.max(n, -n) < 9.0e15 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
+        .Str(b) => .Str { value: std.text.from_utf8_slice(b) ?? "" }
+        .Table(entries) => {
+            let items = list_of(v)
+            if items.len() > 0 && items.len() == entries.len() {
+                let list = std.buf.filled<std.json.Value>(items.len(), .Null)
+                for i in 0..items.len() { list[i] = lua_to_json(items[i]) }
+                return .List { items: move list }
+            }
+            let o = std.json.object()
+            for e in entries {
+                let key = match e.key {
+                    .Num(n) => number_text(n)
+                    _ => e.key.to_str() ?? ""
+                }
+                o.push(key, lua_to_json(e.value))
+            }
+            o.finish()
+        }
+    }
+}
+
+priv fn msgpack_to_lua(v: msgpack.Value) -> lua.Value {
+    match v {
+        .Nil => .Nil
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Num(n.to_f64())
+        .Uint(n) => .Num(n.to_f64())
+        .F32(x) => .Num(x.to_f64())
+        .F64(x) => .Num(x)
+        .Str(s) => lua.Value.from_str(s)
+        .Bin(b) => .Str(b.clone())
+        .Array(items) => {
+            let out: Vec<lua.Entry> = []
+            for i in 0..items.len() {
+                let item = msgpack_to_lua(items[i])
+                if !item.is_nil() { out.push(lua.Entry { key: .Num((i + 1).to_f64()), value: item }) }
+            }
+            .Table(move out)
+        }
+        .Map(entries) => {
+            let out: Vec<lua.Entry> = []
+            for e in entries { out.push(lua.Entry { key: msgpack_to_lua(e.key), value: msgpack_to_lua(e.value) }) }
+            .Table(move out)
+        }
+        _ => .Nil
+    }
+}
+
+priv fn error_table(message: str) -> lua.Value { .Table([lua.Entry { key: lua.Value.from_str("err"), value: lua.Value.from_str(message) }]) }
+
+/// Gives scripts their host functions for one call.
+priv layer ScriptHost(db: std.sync.Shared<std.sync.Mutex<Db>>): lua.Host {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        match name {
+            "__bloodmq_redis" => {
+                let words: Vec<str> = []
+                for a in args { words.push(lua_text(a)?) }
+                let r = std.sync.Shared.with_mutex(db, { mut d => try db_run(mut d, words) })
+                match r {
+                    .Ok(reply) => [to_lua(reply)]
+                    .Err(.Failed(message)) => [error_table(message)]
+                }
+            }
+            "__bloodmq_json_encode" => [lua.Value.from_str(lua_to_json(args[0]).encode())]
+            "__bloodmq_json_decode" => {
+                let v = try { std.json.Value.parse(lua_text(args[0])?)? } catch {
+                    std.json.Bad => fail lua.Error.host("cjson: invalid JSON")
+                    _ => ?
+                }
+                [json_to_lua(v)]
+            }
+            "__bloodmq_unpack" => {
+                let .Str(bytes) = args[0] else { fail lua.Error.host("cmsgpack: expected a string") }
+                let v = try { msgpack.decode_value(bytes)? } catch { _ => fail lua.Error.host("cmsgpack: bad data") }
+                [msgpack_to_lua(v)]
+            }
+            _ => fail lua.Error.host("unknown function $name")
+        }
+    }
+    fn print(line: str) {}
+}

@@ -1,0 +1,39 @@
+/// Conversion between JSON and the MessagePack that the scripts read.
+namespace bloodmq
+
+priv fn to_msgpack(v: std.json.Value) -> msgpack.Value {
+    match v {
+        .Null => .Nil
+        .Bool { value } => .Bool(value)
+        .Str { value } => .Str(value.clone())
+        .Number { .. } => match v.as_i64() {
+            .Some(n) => .Int(n)
+            .None => .F64(v.as_f64() ?? 0.0)
+        }
+        .List { items } => {
+            let out: Vec<msgpack.Value> = []
+            for i in 0..items.len() { out.push(to_msgpack(items[i])) }
+            .Array(move out)
+        }
+        .Object { keys, values } => {
+            let out: Vec<msgpack.Entry> = []
+            for i in 0..keys.len() { out.push(msgpack.Entry { key: .Str(keys[i].clone()), value: to_msgpack(values[i]) }) }
+            .Map(move out)
+        }
+    }
+}
+
+priv fn json_str(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn json_u64(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+priv fn json_opt(s: Option<str>) -> std.json.Value {
+    match s {
+        .Some(x) => json_str(x)
+        .None => .Null
+    }
+}
+
+/// Milliseconds since 1970 on the wall clock.
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ms = std.sys.Clock.wall().ns / 1_000_000
+    if ms < 0 { 0 } else { ms.to_u64() }
+}

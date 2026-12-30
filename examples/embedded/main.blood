@@ -1,0 +1,51 @@
+/// The dashboard under /queues, inside a program that has pages of its own.
+namespace bloodmq.embedded
+
+/// Decides by a header that the proxy in front of this program sets, and that no one else can set.
+/// A program with sessions would look at its session here.
+layer StaffOnly: bloodmq.ui.Gate {
+    fn access(req: http.Request) -> bloodmq.ui.Access {
+        match req.header("X-Role") ?? "" {
+            "admin" => .Write
+            "support" => .Read
+            _ => .None
+        }
+    }
+}
+
+const HOME: u32 = 1
+/// The dashboard takes `bloodmq.ui.ROUTES` ids from here on.
+const QUEUES: u32 = 100
+
+fn dashboard() -> bloodmq.ui.Config { bloodmq.ui.Config { base: "/queues" } }
+
+layer Site: http.App needs { bloodmq.Store, bloodmq.ui.Gate, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", HOME)?
+        bloodmq.ui.add_routes(mut b, dashboard(), QUEUES)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id() == HOME { return http.Response.text(200, "Hello") }
+        bloodmq.ui.respond(req, dashboard(), QUEUES)
+    }
+}
+
+pub fn main() fails { bloodmq.StoreError, http.RouteConflict, std.sys.IoError } {
+    let url = provide { std.sys.Host } { std.sys.Env.var("REDIS_URL") } ?? "redis://127.0.0.1:6379/0"
+    provide { std.sys.Host, bloodmq.redis.Server(bloodmq.redis.Config { url }), StaffOnly, Site } {
+        http.serve(8791)?
+    }
+}
+
+test "only staff see the queues (sim)" {
+    provide { std.sys.Host, bloodmq.sim.Memory, StaffOnly, Site } {
+        assert http.call(.Get, "/", "", "").status == 200
+        assert http.call(.Get, "/queues", "", "").status == 403
+        assert http.call(.Get, "/queues", "X-Role: support\r\n", "").status == 200
+        assert http.call(.Get, "/queues/api/queues", "X-Role: support\r\n", "").status == 200
+        // Support can look, and not act.
+        let act = "{\"queue\":\"mail\",\"action\":\"pause\",\"ids\":[]}"
+        assert http.call(.Post, "/queues/api/act", "Sec-Fetch-Site: same-origin\r\nX-Role: support\r\n", act).status == 403
+    }
+}

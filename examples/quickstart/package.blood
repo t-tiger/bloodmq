@@ -1,0 +1,11 @@
+Package {
+    name: "bloodmq.quickstart"
+    version: "0.1.0"
+    entry: "bloodmq.quickstart.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "bloodmq", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "bloodmq.redis", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodmq.sim", caps: [.Clock, .Fs, .Random, .Scheduler] }
+    ]
+}

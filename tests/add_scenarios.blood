@@ -1,0 +1,119 @@
+namespace bloodmq.tests
+
+@derive(std.Json, Eq)
+priv struct Mail { to: str, copies: u64 }
+
+priv fn mail() -> bloodmq.NewJob { bloodmq.NewJob.of("mail", Mail { to: "a", copies: 2 }) }
+
+/// ADD-02 adding reports created, duplicate and deduplicated
+pub fn add_outcomes(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let job = mail()
+    assert q.add(job)? == bloodmq.Added.Created("1")
+    assert q.add(job)? == bloodmq.Added.Created("2")
+    let named = job.with(bloodmq.JobOptions { id: "order-7" })
+    assert q.add(named)? == bloodmq.Added.Created("order-7")
+    assert q.add(named)? == bloodmq.Added.Duplicate("order-7")
+    let once = job.with(bloodmq.JobOptions { dedup: .Some(bloodmq.Dedup { id: "daily" }) })
+    let holder = q.add(once)?
+    assert holder == bloodmq.Added.Created(holder.id())
+    assert q.add(once)? == bloodmq.Added.Deduplicated(holder.id())
+}
+
+/// ADD-04 a delayed job waits until it is due
+pub fn delays(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let before = clock_ms()
+    let id = q.add(job("later", ["ok:1"]).with(bloodmq.JobOptions { delay_ms: 400 }))?.id()
+    assert q.state(id)? == .Some(bloodmq.JobState.Delayed)
+    work_until(q, quick(), 1)?
+    let waited = nth_run("later", 0)?.from_ms - before
+    assert waited >= 400
+    assert waited < 900
+}
+
+/// ADD-05 lower priorities run first, and jobs without one run before all of them
+pub fn priorities(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let jobs: Vec<(str, u64)> = [("p9", 9), ("p2", 2), ("p2-later", 2), ("none", 0), ("most", bloodmq.MAX_PRIORITY)]
+    for (name, priority) in jobs {
+        let _ = q.add(job(name, ["sleep:3 ok:1"]).with(bloodmq.JobOptions { priority }))?
+    }
+    assert q.counts()? == bloodmq.Counts { waiting: 1, prioritized: 4 }
+    work_until(q, quick(), 5)?
+    assert run_names() == "none p2 p2-later p9 most"
+}
+
+/// ADD-06 a bulk add answers for each job in order
+pub fn bulk(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let named = mail().with(bloodmq.JobOptions { id: "one" })
+    let later = mail().with(bloodmq.JobOptions { id: "two", delay_ms: 60_000 })
+    let urgent = mail().with(bloodmq.JobOptions { id: "three", priority: 1 })
+    let got = q.add_all([named.clone(), later, named, urgent, mail()])?
+    assert got == [bloodmq.Added.Created("one"), .Created("two"), .Duplicate("one"), .Created("three"), .Created("5")]
+    assert q.counts()? == bloodmq.Counts { waiting: 2, delayed: 1, prioritized: 1 }
+    let none = q.add_all([])?
+    assert none.len() == 0
+    // One bad job keeps all of them out.
+    assert is_invalid(try q.add_all([mail(), mail().with(bloodmq.JobOptions { id: "a:b" })]))
+    assert q.counts()?.waiting == 2
+}
+
+/// ADD-08 a lifo job goes ahead of the waiting jobs
+pub fn lifo(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(job("first", ["sleep:3 ok:1"]))?
+    let _ = q.add(job("second", ["sleep:3 ok:1"]))?
+    let _ = q.add(job("ahead", ["sleep:3 ok:1"]).with(bloodmq.JobOptions { lifo: true }))?
+    assert q.list(.Waiting, 0, 10)?.map({ j => j.name.clone() }) == ["ahead", "first", "second"]
+    work_until(q, quick(), 3)?
+    assert run_names() == "ahead first second"
+}
+
+priv fn once(name: str, d: bloodmq.Dedup) -> bloodmq.NewJob { job(name, ["ok:1"]).with(bloodmq.JobOptions { dedup: .Some(d.clone()) }) }
+
+/// DED-01 a deduplication id is held until its job finishes or is removed
+pub fn dedup_until_done(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let d = bloodmq.Dedup { id: "report" }
+    let first = q.add(once("a", d))?.id()
+    assert q.add(once("b", d))? == bloodmq.Added.Deduplicated(first.clone())
+    q.remove(first)?
+    let second = q.add(once("c", d))?
+    assert second is .Created(_)
+    assert q.add(once("d", d))? == bloodmq.Added.Deduplicated(second.id())
+    work_until(q, quick(), 1)?
+    assert q.add(once("e", d))? is .Created(_)
+    assert run_names() == "c"
+}
+
+/// DED-02 a deduplication id with a TTL outlives the job and its record
+pub fn dedup_ttl(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let d = bloodmq.Dedup { id: "report", ttl_ms: 700 }
+    let first = q.add(once("a", d))?.id()
+    // Another job, which stays, tells when the first has gone.
+    let _ = q.add(job("last", ["ok:1"]))?
+    let config = quick()
+    config.keep_completed = .Last(1)
+    let stop = std.tasks.CancelSource.new()
+    let r = scope {
+        let worker = fork { q.work(config, stop)? }
+        while Journal.runs().len() < 2 { nap(10) }
+        nap(50)
+        stop.cancel()
+        std.tasks.Task.join(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    r?
+    assert q.get(first)? is .None
+    assert q.add(once("b", d))? == bloodmq.Added.Deduplicated(first)
+    nap(750)
+    assert q.add(once("c", d))? is .Created(_)
+}
+
+/// DED-03 replace swaps a delayed job for the newer one
+pub fn dedup_replace(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let d = bloodmq.Dedup { id: "save", ttl_ms: 300, extend: true, replace: true }
+    let old = q.add(job("old", ["ok:1"]).with(bloodmq.JobOptions { delay_ms: 300, dedup: .Some(d.clone()) }))?
+    let new = q.add(job("new", ["ok:1"]).with(bloodmq.JobOptions { delay_ms: 300, dedup: .Some(d.clone()) }))?
+    assert new.id() != old.id()
+    assert q.get(old.id())? is .None
+    assert q.counts()?.delayed == 1
+    work_until(q, quick(), 1)?
+    assert run_names() == "new"
+}

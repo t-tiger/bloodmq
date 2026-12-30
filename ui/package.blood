@@ -1,0 +1,10 @@
+Package {
+    name: "bloodmq.ui"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "bloodmq", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "html", source: .Blood }
+    ]
+}

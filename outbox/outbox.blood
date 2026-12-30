@@ -1,0 +1,119 @@
+/// Adds jobs as part of a SQL transaction.
+///
+/// A job that is added to Redis before a transaction commits can run before its data is there, or run
+/// although the transaction failed. `record` writes the job into a table in the same transaction
+/// instead, and a relay moves it to its queue after the commit.
+///
+/// Each job gets its id when it is recorded. A relay that stops between adding a job and deleting its
+/// row adds it again later, and the queue then answers that the id exists. This holds for as long as
+/// the queue keeps the record of the job, so do not combine an outbox with `Keep.None`.
+namespace bloodmq.outbox
+
+/// Creates the table where it does not exist. Run it with the other migrations of the program.
+pub fn create_table_sql(dialect: sql.Dialect) -> str {
+    let seq = match dialect {
+        .Postgres => "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
+        _ => "INTEGER PRIMARY KEY AUTOINCREMENT"
+    }
+    "CREATE TABLE IF NOT EXISTS bloodmq_outbox (seq $seq, prefix TEXT NOT NULL, queue TEXT NOT NULL, job TEXT NOT NULL, recorded_ms BIGINT NOT NULL)"
+}
+
+/// Records a job in the transaction, and returns the id that it will have. It refuses here what the
+/// queue would refuse, so that a relay never meets a job that cannot be added.
+pub fn record(tx: sql.Tx, q: bloodmq.Queue, job: bloodmq.NewJob) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { bloodmq.Error, sql.Error } {
+    if job.options.keep_completed == .Some(bloodmq.Keep.None) || job.options.keep_failed == .Some(bloodmq.Keep.None) {
+        fail bloodmq.Error.Invalid("an outbox needs the record of a finished job, so it cannot be combined with Keep.None")
+    }
+    let named = job.clone()
+    if named.options.id.len() == 0 {
+        named.options.id = try { "${std.Uuid.v4()?}" } catch { _ => fail bloodmq.Error.Invalid("no random numbers for an id") }
+    }
+    q.check(named)?
+    let text = std.json.encode(named)
+    let now = now_ms()
+    let _ = tx.exec(sql"INSERT INTO bloodmq_outbox (prefix, queue, job, recorded_ms) VALUES (${q.prefix()}, ${q.name()}, $text, ${now.to_i64()})")?
+    named.options.id.clone()
+}
+
+@derive(sql.Row)
+priv struct Recorded { seq: i64, prefix: str, queue: str, job: str, recorded_ms: i64 }
+
+/// Moves up to `limit` recorded jobs to their queues, oldest first, and returns how many it moved.
+/// Several relays can run at once.
+pub fn relay(limit: u64) -> u64 needs { bloodmq.Store, sql.Db, std.sys.Clock } fails { bloodmq.Error, sql.Error } {
+    sql.tx_write({ mut tx =>
+        // On PostgreSQL, relays that run at the same time take different rows. SQLite has one writer.
+        let lock = if sql.Db.dialect() is .Postgres { sql.frag(" FOR UPDATE SKIP LOCKED") } else { sql.frag("") }
+        let rows = tx.query_as<Recorded>(sql"SELECT seq, prefix, queue, job, recorded_ms FROM bloodmq_outbox ORDER BY seq LIMIT ${limit.to_i64()}$lock")?
+        if rows.len() == 0 { return 0 }
+        let now = now_ms()
+        let i: u64 = 0
+        while i < rows.len() {
+            // Neighbours for the same queue go together.
+            let jobs: Vec<bloodmq.NewJob> = []
+            let first = i
+            while i < rows.len() && rows[i].queue == rows[first].queue && rows[i].prefix == rows[first].prefix {
+                jobs.push(due_job(rows[i], now)?)
+                i += 1
+            }
+            // `record` has checked the size against the limit of the queue that it was given.
+            let q = bloodmq.Queue.with_prefix(rows[first].prefix, rows[first].queue)?.with_max_payload(9_007_199_254_740_991)
+            let _ = q.add_all(jobs)?
+        }
+        let done = rows.map({ r => r.seq })
+        let _ = tx.exec(sql"DELETE FROM bloodmq_outbox WHERE seq IN ${sql.list(done)}")?
+        rows.len()
+    })?
+}
+
+/// The recorded job, whose delay has been running since it was recorded.
+priv fn due_job(r: Recorded, now: u64) -> bloodmq.NewJob fails { bloodmq.Error } {
+    let job = try { std.json.decode<bloodmq.NewJob>(r.job)? } catch { _ => fail .Invalid("row ${r.seq} of bloodmq_outbox does not hold a job") }
+    let waited = std.u64.saturating_sub(now, r.recorded_ms.to_u64())
+    job.options.delay_ms = std.u64.saturating_sub(job.options.delay_ms, waited)
+    job
+}
+
+/// How `run` works.
+@derive(Copy)
+pub struct Config {
+    /// Most jobs in one transaction.
+    batch: u64 = 100
+    /// How long to wait when nothing is recorded, which is also about how late a job can be.
+    idle_ms: u64 = 200
+    /// The longest wait after a failure. Waits start at `idle_ms` and double.
+    max_wait_ms: u64 = 10_000
+}
+
+/// Relays until `stop` is cancelled. When the database or Redis cannot be reached it says so in the log
+/// and tries again.
+pub fn run(config: Config, stop: std.tasks.CancelSource) needs { bloodmq.Store, sql.Db, std.Log, std.sys.Clock, std.tasks.Tasks } {
+    let wait = config.idle_ms
+    while !stop.is_cancelled() {
+        let moved: Option<u64> = try relay(config.batch)
+        match moved {
+            .Some(n) => {
+                wait = config.idle_ms
+                // A full batch means that there may be more.
+                if n >= config.batch { continue }
+            }
+            .None => {
+                wait = std.num.min(wait * 2, config.max_wait_ms)
+                std.Log.emit(std.log.Level.Warn, "bloodmq.outbox", .None, "the database or Redis did not answer; the next try is in $wait ms", [])
+            }
+        }
+        pause(wait, stop)
+    }
+}
+
+/// Sleeps in short steps, so that `stop` is noticed.
+priv fn pause(ms: u64, stop: std.tasks.CancelSource) needs { std.tasks.Tasks } {
+    let left = ms
+    while left > 0 && !stop.is_cancelled() {
+        let step = std.num.min(left, 100)
+        let _ = try std.tasks.sleep(std.time.millis(step.to_i64()))
+        left -= step
+    }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }

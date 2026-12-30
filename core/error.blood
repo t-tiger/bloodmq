@@ -1,0 +1,53 @@
+namespace bloodmq
+
+/// Why an operation did not happen. No variant contains job data.
+@derive(Eq, Show)
+pub enum Error {
+    /// Redis could not answer. See `StoreError` for whether the operation may have run.
+    Store(StoreError)
+    /// The input was refused before Redis was called.
+    Invalid(str)
+    JobNotFound
+    /// The job is not in a state that allows the operation.
+    WrongState
+    /// Another worker owns the job, or its lock expired.
+    LockLost
+    ParentNotFound
+    PendingChildren
+    FailedChildren
+    /// The job was made by a scheduler. Remove the scheduler instead.
+    BelongsToScheduler
+    /// The scheduler's next run could not be placed, because a job already has its id.
+    SchedulerConflict
+    /// A script answered with a code that this version does not know.
+    Unknown(i64)
+}
+
+/// The error for a script's negative result.
+priv fn error_of_code(code: i64) -> Error {
+    match code {
+        -1 => .JobNotFound
+        -2 | -6 => .LockLost
+        -3 => .WrongState
+        -4 => .PendingChildren
+        -5 => .ParentNotFound
+        -8 => .BelongsToScheduler
+        -9 => .FailedChildren
+        -10 | -11 => .SchedulerConflict
+        _ => .Unknown(code)
+    }
+}
+
+priv fn call_store(call: Call) -> Reply needs { Store } fails { Error } {
+    try { Store.call(call)? } catch { e => fail .Store(e) }
+}
+
+/// Runs a script that answers with a status, where zero or more is success.
+priv fn call_status(call: Call) -> i64 needs { Store } fails { Error } {
+    let r = call_store(call)?
+    match r.as_int() {
+        .Some(n) if n < 0 => fail error_of_code(n)
+        .Some(n) => n
+        .None => fail .Store(.Protocol("expected a status"))
+    }
+}

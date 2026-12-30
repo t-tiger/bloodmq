@@ -1,0 +1,214 @@
+/// What the scenarios share. `tools/gen-conformance.mjs` makes one test for each store from every
+/// public function in `*_scenarios.blood`.
+namespace bloodmq.tests
+
+/// The test server that `tools/test.sh` starts. Never a server in use.
+priv const TEST_URL: str = "redis://127.0.0.1:26379/0"
+
+priv fn test_config() -> bloodmq.redis.Config { bloodmq.redis.Config { url: TEST_URL } }
+
+/// A queue that no other test uses.
+priv fn fresh_queue() -> bloodmq.Queue needs { std.sys.Random } fails { bloodmq.Error } {
+    let id = try { std.Uuid.v4()? } catch { _ => fail .Invalid("no random numbers") }
+    bloodmq.Queue.new("t-$id")?
+}
+
+/// One run of a handler.
+@derive(Eq, Show)
+priv struct Run {
+    id: str
+    name: str
+    from_ms: u64
+    to_ms: u64
+    cancelled: bool
+}
+
+/// What handlers and workers did, in order.
+shareable service Journal {
+    fn ran(run: Run)
+    fn runs() -> Vec<Run>
+    fn saw(event: bloodmq.Event)
+    fn events() -> Vec<bloodmq.Event>
+}
+
+priv struct Notes { runs: Vec<Run>, events: Vec<bloodmq.Event> }
+
+priv fn drop_notes(move notes: std.sync.Shared<std.sync.Mutex<Notes>>) { std.sync.Shared.release_mutex(move notes) }
+
+layer Notebook: Journal {
+    let notes: std.sync.Shared<std.sync.Mutex<Notes>> = std.sync.Shared.new_mutex(Notes { runs: [], events: [] })
+    defer drop_notes(move notes)
+    fn ran(run: Run) { std.sync.Shared.with_mutex(notes, { mut n => n.runs.push(run.clone()) }) }
+    fn runs() -> Vec<Run> { std.sync.Shared.with_mutex(notes, { mut n => n.runs.clone() }) }
+    fn saw(event: bloodmq.Event) { std.sync.Shared.with_mutex(notes, { mut n => n.events.push(event.clone()) }) }
+    fn events() -> Vec<bloodmq.Event> { std.sync.Shared.with_mutex(notes, { mut n => n.events.clone() }) }
+}
+
+layer JournalObserver: bloodmq.Observer needs { Journal } {
+    fn observe(event: bloodmq.Event) { Journal.saw(event) }
+}
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+/// Does what the payload says. The payload is a list with one entry for each start of the job, and the
+/// last entry stands for all later ones: `["fail:boom", "sleep:20 ok:7"]`.
+layer Scripted: bloodmq.Handler needs { Journal, std.sys.Clock } {
+    fn handle(job: bloodmq.Job) -> bloodmq.Outcome {
+        let from_ms = clock_ms()
+        let steps = std.json.decode<Vec<str>>(job.data) ?? []
+        let outcome = bloodmq.Outcome.done()
+        let cancelled = false
+        if steps.len() > 0 {
+            let step = steps[std.num.min(std.u64.saturating_sub(job.attempts_started, 1), steps.len() - 1)]
+            for word in step.split(" ") {
+                let at = word.find(":") ?? word.len()
+                let verb = word[0..at].clone()
+                let rest = if at < word.len() { word[at + 1..word.len()].clone() } else { "" }
+                let number = std.num.parse_u64(rest) ?? 0
+                match verb {
+                    "sleep" => {
+                        let flag = std.sync.WaitFlag.new()
+                        let until = clock_ms() + number
+                        let _ = flag.wait_cancel(.Some(number * 1_000_000))
+                        std.sync.WaitFlag.close(move flag)
+                        if clock_ms() < until { cancelled = true }
+                    }
+                    "ok" => outcome = .Complete(rest)
+                    "fail" => outcome = .Fail(rest)
+                    "dead" => outcome = .FailPermanently(rest)
+                    "delay" => outcome = .Delay(number)
+                    "limit" => outcome = .RateLimit(number)
+                    _ => outcome = .FailPermanently("the test has an unknown step: $verb")
+                }
+            }
+        }
+        if cancelled { outcome = .Fail("cancelled") }
+        Journal.ran(Run { id: job.id.clone(), name: job.name.clone(), from_ms, to_ms: clock_ms(), cancelled })
+        outcome
+    }
+}
+
+priv fn job(name: str, steps: [str]) -> bloodmq.NewJob {
+    let all: Vec<str> = []
+    for s in steps { all.push(s.clone()) }
+    bloodmq.NewJob.of(name, all)
+}
+
+/// Fast settings, so that nothing in a scenario waits for a default.
+priv fn quick() -> bloodmq.WorkerConfig { bloodmq.WorkerConfig { idle_wait_ms: 200, stalled_check_ms: 200, lock_ms: 1_000, grace_ms: 1_000 } }
+
+/// Runs a worker until `finished` jobs have completed or failed, then stops it.
+priv fn work_until(q: bloodmq.Queue, config: bloodmq.WorkerConfig, finished: u64) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    let stop = std.tasks.CancelSource.new()
+    let (ended, waited) = scope {
+        let worker = fork { q.work(config, stop)? }
+        let waited = try wait_finished(q, finished)
+        stop.cancel()
+        (std.tasks.Task.join(move worker), waited)
+    }
+    std.tasks.CancelSource.close(move stop)
+    if waited is .Err(e) { fail e }
+    if ended is .Err(e) { fail e }
+}
+
+/// Reads two sizes, because a script on each look would make virtual time expensive.
+priv fn finished_jobs(q: bloodmq.Queue) -> u64 needs { bloodmq.Store } fails { bloodmq.Error } {
+    let n: i64 = 0
+    for part in ["completed", "failed"] {
+        n += match try bloodmq.Store.call(.Command([.Text("ZCARD"), .Text(q.key(part))])) {
+            .Ok(r) => r.as_int() ?? 0
+            .Err(e) => fail .Store(e)
+        }
+    }
+    n.to_u64()
+}
+
+priv fn wait_finished(q: bloodmq.Queue, finished: u64) needs { bloodmq.Store, std.sys.Clock, std.tasks.Tasks } fails { bloodmq.Error } {
+    let give_up = clock_ms() + 8_000
+    while finished_jobs(q)? < finished {
+        if clock_ms() > give_up { fail .Invalid("still waiting for $finished jobs") }
+        nap(20)
+    }
+}
+
+priv fn must_get(q: bloodmq.Queue, id: str) -> bloodmq.Job needs { bloodmq.Store } fails { bloodmq.Error } {
+    match q.get(id)? {
+        .Some(j) => j
+        .None => fail .JobNotFound
+    }
+}
+
+/// Time zones without files, for virtual time. Japan has no clock changes.
+layer TokyoOnly: bloodmq.Zones {
+    fn find(name: str) -> time.TimeZone fails { bloodmq.Error } {
+        match name {
+            "UTC" => time.TimeZone.utc()
+            "Asia/Tokyo" => time.TimeZone.fixed(32_400, "JST")
+            _ => fail .Invalid("the time zone '$name' is unknown here")
+        }
+    }
+}
+
+priv fn nap(ms: u64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+
+/// Runs two workers until `finished` jobs have completed or failed.
+priv fn work_pair(q: bloodmq.Queue, a: bloodmq.WorkerConfig, b: bloodmq.WorkerConfig, finished: u64) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    let stop = std.tasks.CancelSource.new()
+    let (one, two, waited) = scope {
+        let first = fork { q.work(a, stop)? }
+        let second = fork { q.work(b, stop)? }
+        let waited = try wait_finished(q, finished)
+        stop.cancel()
+        (std.tasks.Task.join(move first), std.tasks.Task.join(move second), waited)
+    }
+    std.tasks.CancelSource.close(move stop)
+    if waited is .Err(e) { fail e }
+    if one is .Err(e) { fail e }
+    if two is .Err(e) { fail e }
+}
+
+/// The names of the jobs that ran, in the order in which they started.
+priv fn run_names() -> str needs { Journal } {
+    let runs = Journal.runs()
+    runs.sort_by_key({ r => r.from_ms })
+    std.text.join(runs.map({ r => r.name.clone() }), " ")
+}
+
+/// The run number `i` of the jobs with this name.
+priv fn nth_run(name: str, i: u64) -> Run needs { Journal } fails { bloodmq.Error } {
+    let seen: u64 = 0
+    for r in Journal.runs() {
+        if r.name == name {
+            if seen == i { return r.clone() }
+            seen += 1
+        }
+    }
+    fail .Invalid("$name ran $seen times")
+}
+
+priv fn count_runs(name: str) -> u64 needs { Journal } {
+    let n: u64 = 0
+    for r in Journal.runs() { if r.name == name { n += 1 } }
+    n
+}
+
+/// The most runs that overlapped.
+priv fn most_at_once() -> u64 needs { Journal } {
+    let runs = Journal.runs()
+    let most: u64 = 0
+    for a in runs {
+        let n: u64 = 0
+        for b in runs { if b.from_ms <= a.from_ms && a.from_ms < b.to_ms { n += 1 } }
+        most = std.num.max(most, n)
+    }
+    most
+}
+
+priv fn is_invalid<T>(r: Result<T, bloodmq.Error>) -> bool { r is .Err(.Invalid(_)) }
+
+/// Runs one command on the store that is provided.
+priv fn admin(words: [str]) -> bloodmq.Reply needs { bloodmq.Store } fails { bloodmq.Error } {
+    let args: Vec<bloodmq.Arg> = []
+    for w in words { args.push(.Text(w.clone())) }
+    try { bloodmq.Store.call(.Command(move args))? } catch { e => fail .Store(e) }
+}

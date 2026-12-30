@@ -1,0 +1,162 @@
+/// Tests that break or reconfigure a Redis server. Each has a server to itself.
+namespace bloodmq.tests
+
+priv fn fault_config(port: u64) -> bloodmq.redis.Config { bloodmq.redis.Config { url: "redis://127.0.0.1:$port/0" } }
+
+/// Stops the server on `port`, if there is one. Only these tests use these ports.
+priv fn stop_server(port: u64) needs { std.sys.Process } {
+    let c = std.sys.command("redis-cli")
+    for a in ["-p", "$port", "SHUTDOWN", "NOSAVE"] { std.sys.arg(mut c, a) }
+    let _ = try std.sys.Process.run_status(c)
+}
+
+/// Starts an empty server on `port`, in place of one that a failed run left behind.
+priv fn start_server(port: u64) needs { std.sys.Process, std.tasks.Tasks } fails { bloodmq.Error } {
+    stop_server(port)
+    let c = std.sys.command("redis-server")
+    for a in ["--port", "$port", "--bind", "127.0.0.1", "--save", "", "--appendonly", "no", "--daemonize", "yes"] { std.sys.arg(mut c, a) }
+    let _ = try { std.sys.Process.run(c)? } catch { _ => fail .Invalid("cannot start redis-server") }
+    nap(400)
+}
+
+test "STO-01 a script that the server forgot is loaded again (faults)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        start_server(26381)?
+        provide { bloodmq.redis.Server(fault_config(26381)) } {
+            let q = fresh_queue()?
+            let _ = q.add(mail())?
+            let _ = admin(["SCRIPT", "FLUSH"])?
+            assert q.add(mail())? == bloodmq.Added.Created("2")
+            let _ = admin(["SCRIPT", "FLUSH"])?
+            assert q.add_all([mail(), mail()])? == [bloodmq.Added.Created("3"), .Created("4")]
+            assert q.counts()?.waiting == 4
+        }
+        stop_server(26381)
+    }
+}
+
+test "STO-02 connections are bounded and shared (faults)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        start_server(26382)?
+        provide { bloodmq.redis.Server(bloodmq.redis.Config { max_connections: 3, ..fault_config(26382) }) } {
+            let q = fresh_queue()?
+            std.tasks.for_n_unordered(40, 20, { _ => let _ = try q.add(mail()) })
+            assert q.counts()?.waiting == 40
+            let .Bulk(info) = admin(["INFO", "clients"])? else { fail bloodmq.Error.WrongState }
+            let text = std.text.from_utf8_slice(info)?
+            let at = text.find("connected_clients:")?
+            let rest = text[at + 18..text.len()]
+            let open = std.num.parse_u64(rest[0..rest.find("\r")?])?
+            assert open >= 2
+            assert open <= 3
+        }
+        stop_server(26382)
+    }
+}
+
+test "STO-02 a connection that the server cut is replaced (faults)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        start_server(26383)?
+        provide { bloodmq.redis.Server(fault_config(26383)) } {
+            let q = fresh_queue()?
+            let _ = q.add(mail())?
+            let _ = admin(["CLIENT", "KILL", "TYPE", "normal", "SKIPME", "no"])?
+            // The first call may find the cut connection. It must say so, and the next one must work.
+            let first = try q.add(mail())
+            assert first is .Ok(_) || first is .Err(.Store(.Unavailable(_)))
+            assert q.add(mail())? is .Created(_)
+        }
+        stop_server(26383)
+    }
+}
+
+test "STO-03 a server that may evict keys is refused (faults)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        start_server(26384)?
+        {
+            provide { bloodmq.redis.Server(bloodmq.redis.Config { require_noeviction: false, ..fault_config(26384) }) } {
+                let _ = admin(["CONFIG", "SET", "maxmemory-policy", "allkeys-lru"])?
+            }
+            let q = fresh_queue()?
+            let refused = try {
+                provide { bloodmq.redis.Server(fault_config(26384)) } { q.add(mail())? }
+                ""
+            } catch {
+                bloodmq.StoreError.Unavailable(why) => why.clone()
+                _ => "another error"
+            }
+            let allowed = provide { bloodmq.redis.Server(bloodmq.redis.Config { require_noeviction: false, ..fault_config(26384) }) } {
+                let added = try q.add(mail())
+                let _ = admin(["CONFIG", "SET", "maxmemory-policy", "noeviction"])?
+                added
+            }
+            assert refused.starts_with("maxmemory-policy is allkeys-lru")
+            assert allowed is .Ok(.Created(_))
+        }
+        stop_server(26384)
+    }
+}
+
+test "RUN-09 a worker survives cut connections and loses no job (faults)" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        start_server(26385)?
+        provide { bloodmq.redis.Server(fault_config(26385)), bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+            let q = fresh_queue()?
+            for i in 0..60 { let _ = q.add(job("j$i", ["sleep:30 ok:1"]))? }
+            let config = quick()
+            config.concurrency = 4
+            config.max_stalled = 20
+            let stop = std.tasks.CancelSource.new()
+            let (ended, waited) = scope {
+                let worker = fork { q.work(config, stop)? }
+                for _ in 0..5 {
+                    nap(80)
+                    let _ = try admin(["CLIENT", "KILL", "TYPE", "normal"])
+                }
+                let waited = try wait_finished(q, 60)
+                stop.cancel()
+                (std.tasks.Task.join(move worker), waited)
+            }
+            std.tasks.CancelSource.close(move stop)
+            ended?
+            waited?
+            assert q.counts()? == bloodmq.Counts { completed: 60 }
+            assert Journal.events().any({ e => e is .StoreFailed { .. } })
+        }
+        stop_server(26385)
+    }
+}
+
+test "RUN-09 a worker outlives its server and goes on when it returns (faults)" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+        start_server(26386)?
+        provide { bloodmq.redis.Server(fault_config(26386)) } {
+            let q = bloodmq.Queue.new("away")?
+            let stop = std.tasks.CancelSource.new()
+            let (ended, result) = scope {
+                let worker = fork { q.work(quick(), stop)? }
+                let result = try {
+                    let _ = q.add(job("before", ["ok:1"]))?
+                    wait_finished(q, 1)?
+                    let _ = try admin(["SHUTDOWN", "NOSAVE"])
+                    nap(1_500)
+                    let failures = Journal.events().filter({ e => e is .StoreFailed { .. } }).len()
+                    start_server(26386)?
+                    let _ = q.add(job("after", ["ok:1"]))?
+                    wait_finished(q, 1)?
+                    failures
+                }
+                stop.cancel()
+                (std.tasks.Task.join(move worker), result)
+            }
+            std.tasks.CancelSource.close(move stop)
+            ended?
+            let failures = result?
+            assert run_names() == "before after"
+            // It neither gives up nor hammers the server.
+            assert failures >= 3
+            assert failures <= 20
+        }
+        stop_server(26386)
+    }
+}

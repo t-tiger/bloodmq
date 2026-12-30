@@ -1,0 +1,54 @@
+/// The code in docs/workers.md.
+namespace bloodmq.guide
+
+/// What the handler needs from the outside. A test provides its own.
+shareable service Payments {
+    /// Charges an order, and answers with an HTTP status.
+    fn charge(order: u64) -> u16
+}
+
+layer Charge: bloodmq.Handler needs { Payments } {
+    fn handle(job: bloodmq.Job) -> bloodmq.Outcome {
+        let .Ok(invoice) = try job.payload<Invoice>() else { return .FailPermanently("this is not an invoice") }
+        match Payments.charge(invoice.order) {
+            200 => .Complete("{\"paid\":true}")
+            // The order is not ready. That is no failure, so it uses no attempt.
+            409 => .Delay(60_000)
+            // Nobody may call for a while, so the whole queue rests for 30 seconds.
+            429 => .RateLimit(30_000)
+            402 => .FailPermanently("the card was declined")
+            status => .Fail("the payment service answered $status")
+        }
+    }
+}
+
+fn payment_worker() -> bloodmq.WorkerConfig {
+    bloodmq.WorkerConfig {
+        name: "payments-1"
+        concurrency: 20
+        timeout: .After(120_000)
+        // At most 100 jobs a minute, over all workers of the queue.
+        limiter: .Some(bloodmq.Limiter { max: 100, duration_ms: 60_000 })
+        keep_completed: .Recent { age_s: 86_400, count: 10_000 }
+    }
+}
+
+/// Computes for a long time without waiting for anything, so it has to look whether it should stop.
+layer Count: bloodmq.Handler {
+    fn handle(job: bloodmq.Job) -> bloodmq.Outcome {
+        let .Ok(limit) = try job.payload<u64>() else { return .FailPermanently("this is not a number") }
+        let total: u64 = 0
+        for n in 0..limit {
+            if n % 10_000 == 0 && std.tasks.scope_cancelled() { return .Fail("stopped halfway") }
+            total += n % 7
+        }
+        bloodmq.Outcome.of(total)
+    }
+}
+
+/// Says when a job has failed for good.
+layer Alert: bloodmq.Observer needs { std.sys.Stdio } {
+    fn observe(event: bloodmq.Event) {
+        if event is .Failed { queue, name, reason, .. } { std.sys.Stdio.eprintln("$name in $queue gave up: $reason") }
+    }
+}

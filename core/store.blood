@@ -1,0 +1,88 @@
+/// The boundary between bloodmq and Redis.
+///
+/// Every state change is one `Call` that runs a BullMQ script. `bloodmq.redis` answers with a real
+/// server and `bloodmq.sim` answers in memory, running the same scripts.
+namespace bloodmq
+
+/// A Lua script with the SHA-1 that Redis knows it by.
+pub struct Script {
+    name: str
+    sha: str
+    key_count: u64
+    source: str
+}
+
+/// One argument of a script or command. `Bytes` is sent as is.
+@derive(Eq)
+pub enum Arg {
+    Text(str)
+    Bytes(Vec<u8>)
+    Int(i64)
+}
+
+/// A reply, without protocol details that differ between servers.
+@derive(Eq, Show)
+pub enum Reply {
+    Nil
+    Int(i64)
+    Bulk(Vec<u8>)
+    List(Vec<Reply>)
+}
+
+/// Why a store could not answer. No variant contains arguments, so none can leak a payload.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// The server cannot be reached. The call may or may not have run.
+    Unavailable(str)
+    /// No answer in time. The call may or may not have run.
+    Timeout
+    /// The server refused the call. It did not run to the end.
+    Server(str)
+    /// The answer had an unexpected shape.
+    Protocol(str)
+}
+
+/// One unit of work for a store.
+pub enum Call {
+    Run { script: Script, keys: Vec<str>, args: Vec<Arg> }
+    Command(Vec<Arg>)
+}
+
+/// What woke a waiting worker. A `score` of 0 means a job is ready, and any other value is the
+/// time in milliseconds at which the next delayed job is due.
+@derive(Eq, Show, Copy)
+pub struct Marker {
+    score: f64
+}
+
+pub shareable service Store {
+    /// Runs one call atomically.
+    fn call(call: Call) -> Reply fails { StoreError }
+
+    /// Runs calls in order. With `atomic`, no other client's call runs between them.
+    fn batch(calls: Vec<Call>, atomic: bool) -> Vec<Result<Reply, StoreError>> fails { StoreError }
+
+    /// Waits until `key` has a marker and takes it, or answers `.None` after `timeout_ms`.
+    fn wait_marker(key: str, timeout_ms: u64) -> Option<Marker> fails { StoreError }
+}
+
+/// The reply as an integer, also when a server sends the digits as text.
+pub fn Reply.as_int(r: Reply) -> Option<i64> {
+    match r {
+        .Int(n) => .Some(n)
+        .Bulk(b) => {
+            let text = std.text.from_utf8_slice(b) ?? ""
+            try { .Some(std.num.parse_i64(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        }
+        _ => .None
+    }
+}
+
+/// The reply as text, or `.None` when it is not a string in UTF-8.
+pub fn Reply.as_text(r: Reply) -> Option<str> {
+    match r {
+        .Bulk(b) => try { .Some(std.text.from_utf8_slice(b)?) } catch { std.Malformed { .. } => .None }
+        .Int(n) => .Some("$n")
+        _ => .None
+    }
+}

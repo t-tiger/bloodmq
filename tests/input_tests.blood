@@ -1,0 +1,71 @@
+/// What is refused before a store is called, and pure functions.
+namespace bloodmq.tests
+
+/// Answers nothing, so that an input error proves that no call was made.
+layer NoStore: bloodmq.Store {
+    fn call(call: bloodmq.Call) -> bloodmq.Reply fails { bloodmq.StoreError } { fail .Unavailable("called") }
+    fn batch(calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> fails { bloodmq.StoreError } { fail .Unavailable("called") }
+    fn wait_marker(key: str, timeout_ms: u64) -> Option<bloodmq.Marker> fails { bloodmq.StoreError } { fail .Unavailable("called") }
+}
+
+priv fn refused(o: bloodmq.JobOptions) -> bool needs { std.sys.Clock } fails { bloodmq.Error } {
+    let q = bloodmq.Queue.new("q")?
+    provide { NoStore } { is_invalid(try q.add(job("x", ["ok:1"]).with(o))) }
+}
+
+test "ADD-03 bad options are refused before Redis is called" {
+    provide { std.tasks.SimClock } {
+        assert refused(bloodmq.JobOptions { id: "a:b" })?
+        assert refused(bloodmq.JobOptions { id: "123" })?
+        for part in ["wait", "meta", "completed", "marker", "id"] { assert refused(bloodmq.JobOptions { id: part.clone() })? }
+        assert refused(bloodmq.JobOptions { priority: 2_097_152 })?
+        assert refused(bloodmq.JobOptions { attempts: 0 })?
+        assert refused(bloodmq.JobOptions { dedup: .Some(bloodmq.Dedup { id: "" }) })?
+        // Good options reach the store, which answers with another error.
+        assert !refused(bloodmq.JobOptions { id: "a-1" })?
+        assert !refused(bloodmq.JobOptions { priority: 2_097_151 })?
+        assert is_invalid(try bloodmq.Queue.new("a:b"))
+        assert is_invalid(try bloodmq.Queue.new(""))
+    }
+}
+
+test "ADD-07 a payload must be JSON and within the limit" {
+    provide { std.tasks.SimClock, NoStore } {
+        let q = bloodmq.Queue.new("q")?
+        assert is_invalid(try q.add(bloodmq.NewJob { name: "x", data: "{oops" }))
+        assert is_invalid(try q.add(bloodmq.NewJob { name: "x", data: "" }))
+        assert is_invalid(try q.with_max_payload(3).add(bloodmq.NewJob { name: "x", data: "1234" }))
+        assert !is_invalid(try q.with_max_payload(4).add(bloodmq.NewJob { name: "x", data: "1234" }))
+        let big = "\"${std.text.join(Vec.filled(1_048_576, "x"), "")}\""
+        assert is_invalid(try q.add(bloodmq.NewJob { name: "x", data: big }))
+    }
+}
+
+test "SCH-06 a bad pattern, zone or interval is refused when the scheduler is made" {
+    provide { std.tasks.SimClock, NoStore, TokyoOnly } {
+        let q = bloodmq.Queue.new("q")?
+        for pattern in ["", "* * * *", "61 * * * *", "0 0 30 2 *", "0 0 L * *", "0 0 * * 1#2", "* * * * * * *", "60 * * * * *", "x * * * * *"] {
+            assert is_invalid(try q.upsert_schedule(tick("s", .Cron { pattern: pattern.clone(), zone: "UTC" })))
+        }
+        assert is_invalid(try q.upsert_schedule(tick("s", .Cron { pattern: "* * * * *", zone: "Mars/Base" })))
+        assert is_invalid(try q.upsert_schedule(tick("s", .Every(0))))
+        assert is_invalid(try q.upsert_schedule(tick("a:b", .Every(5))))
+        assert !is_invalid(try q.upsert_schedule(tick("s", .Every(5))))
+    }
+}
+
+test "RET-02 backoff grows, is capped, and jitter only shortens it" {
+    let fixed = bloodmq.Backoff.Fixed { delay_ms: 500, jitter: 0.0 }
+    assert fixed.wait_ms(1, 0.5) == 500
+    assert fixed.wait_ms(9, 0.5) == 500
+    let doubling = bloodmq.Backoff.Exponential { delay_ms: 1_000, jitter: 0.0 }
+    assert doubling.wait_ms(1, 0.0) == 1_000
+    assert doubling.wait_ms(2, 0.0) == 2_000
+    assert doubling.wait_ms(5, 0.0) == 16_000
+    assert doubling.wait_ms(1_000_000, 0.0) == bloodmq.MAX_BACKOFF_MS
+    let spread = bloodmq.Backoff.Exponential { delay_ms: 1_000, jitter: 0.5 }
+    assert spread.wait_ms(1, 0.0) == 500
+    assert spread.wait_ms(1, 1.0) == 1_000
+    assert spread.wait_ms(1, 0.5) == 750
+    assert bloodmq.Backoff.None.wait_ms(3, 0.5) == 0
+}

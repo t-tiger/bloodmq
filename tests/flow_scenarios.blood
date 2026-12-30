@@ -1,0 +1,87 @@
+namespace bloodmq.tests
+
+priv fn leaf(q: bloodmq.Queue, name: str, step: str, on_failure: bloodmq.OnChildFailure) -> bloodmq.Child {
+    bloodmq.Child { flow: bloodmq.Flow { queue: q.clone(), job: job(name, [step.clone()]).with(bloodmq.JobOptions { id: name.clone() }) }, on_failure }
+}
+
+priv fn parent(q: bloodmq.Queue, children: Vec<bloodmq.Child>) -> bloodmq.Flow {
+    bloodmq.Flow { queue: q.clone(), job: job("parent", ["ok:1"]).with(bloodmq.JobOptions { id: "parent" }), children: children.clone() }
+}
+
+/// FLO-01 a parent runs after its children, which can be in other queues
+pub fn waits_for_children(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let other = bloodmq.Queue.new("${q.name()}-other")?
+    let inner = bloodmq.Child {
+        flow: bloodmq.Flow { queue: q.clone(), job: job("inner", ["ok:2"]).with(bloodmq.JobOptions { id: "inner" }), children: [leaf(q, "deep", "sleep:50 ok:3", .FailParent)] }
+        on_failure: .FailParent
+    }
+    let added = bloodmq.add_flow(parent(q, [inner, leaf(other, "far", "ok:4", .FailParent)]))?
+    assert added.id == "parent"
+    assert added.children.map({ c => c.id.clone() }) == ["inner", "far"]
+    assert added.children[1].queue == other.qualified()
+    assert q.counts()? == bloodmq.Counts { waiting: 1, waiting_children: 2 }
+    assert must_get(q, "deep")?.parent == .Some(bloodmq.ParentRef { id: "inner", queue: q.qualified() })
+    let stop = std.tasks.CancelSource.new()
+    let (one, there, waited, early) = scope {
+        let here = fork { q.work(quick(), stop)? }
+        nap(300)
+        let early = count_runs("parent")
+        let there = try work_until(other, quick(), 1)
+        let waited = try wait_finished(q, 3)
+        stop.cancel()
+        (std.tasks.Task.join(move here), there, waited, early)
+    }
+    std.tasks.CancelSource.close(move stop)
+    one?
+    there?
+    waited?
+    assert early == 0
+    assert run_names() == "deep inner far parent"
+}
+
+/// FLO-02 a parent reads what its children produced
+pub fn reads_children(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = bloodmq.add_flow(parent(q, [leaf(q, "a", "ok:{\"n\":1}", .FailParent), leaf(q, "b", "fail:broken", .Ignore)]))?
+    assert q.children("parent")?.map({ c => c.state.clone() }) == [bloodmq.ChildState.Pending, .Pending]
+    work_until(q, quick(), 3)?
+    assert q.children("parent")? == [
+        bloodmq.ChildJob { queue: q.qualified(), id: "a", state: .Completed("{\"n\":1}") }
+        bloodmq.ChildJob { queue: q.qualified(), id: "b", state: .Ignored("broken") }
+    ]
+}
+
+/// FLO-03 each policy decides what a failed child does to its parent
+pub fn child_policies(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let expected: Vec<(str, bloodmq.OnChildFailure, bloodmq.JobState, u64)> = [
+        ("fails", .FailParent, .Failed, 0)
+        ("ignores", .Ignore, .Completed, 1)
+        ("runs", .RunParentNow, .Completed, 1)
+        ("waits", .Wait, .WaitingChildren, 0)
+    ]
+    for (name, policy, _, _) in expected {
+        let flow = parent(q, [leaf(q, "bad-$name", "fail:broken", policy)])
+        flow.job.name = name.clone()
+        flow.job.options.id = name.clone()
+        flow.children[0].flow.job.data = "[\"fail:broken\",\"ok:1\"]"
+        let _ = bloodmq.add_flow(flow)?
+    }
+    work_until(q, quick(), 7)?
+    for (name, _, state, runs) in expected {
+        assert q.state(name)? == .Some(state)
+        assert count_runs(name) == runs
+    }
+    // The waiting parent goes on when its child is retried and completes.
+    assert q.children("waits")? == [bloodmq.ChildJob { queue: q.qualified(), id: "bad-waits", state: .Pending }]
+    q.retry("bad-waits")?
+    work_until(q, quick(), 8)?
+    assert q.state("waits")? == .Some(bloodmq.JobState.Completed)
+}
+
+/// FLO-01 a child that had finished before does not hold its parent back
+pub fn finished_child(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(job("a", ["ok:1"]).with(bloodmq.JobOptions { id: "a" }))?
+    work_until(q, quick(), 1)?
+    let _ = bloodmq.add_flow(parent(q, [leaf(q, "a", "ok:1", .FailParent)]))?
+    work_until(q, quick(), 2)?
+    assert run_names() == "a parent"
+}

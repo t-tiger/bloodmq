@@ -1,0 +1,10 @@
+Package {
+    name: "bloodmq.redis"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    test_caps: [.Env, .Stdio]
+    deps: [
+        Dep { name: "bloodmq", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "redis", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+}

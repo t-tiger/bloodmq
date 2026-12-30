@@ -1,0 +1,19 @@
+Package {
+    name: "bloodmq.tests"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    test_caps: [.Env, .Tty]
+    deps: [
+        Dep { name: "bloodmq", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "bloodmq.redis", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "time", source: .Blood, caps: [.Fs] }
+        Dep { name: "bloodmq.sim", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "bloodmq.ui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodmq.outbox", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

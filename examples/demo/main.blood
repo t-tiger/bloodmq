@@ -1,0 +1,121 @@
+/// A dashboard over queues that do something: `blood run bloodmq.demo.main`, then open the printed address.
+/// It uses the Redis server at REDIS_URL, or the one on this computer, under the prefix "demo".
+namespace bloodmq.demo
+
+const PORT: u16 = 8790
+const PREFIX: str = "demo"
+
+priv fn queue(name: str) -> bloodmq.Queue fails { bloodmq.Error } { bloodmq.Queue.with_prefix(PREFIX, name)? }
+
+/// Pretends to work. The name of the job says how long it takes and how often it fails.
+layer Work: bloodmq.Handler needs { std.sys.Random, std.tasks.Tasks } {
+    fn handle(job: bloodmq.Job) -> bloodmq.Outcome {
+        let (ms, failures): (i64, u64) = match job.name {
+            "welcome" => (120, 0)
+            "receipt" => (250, 4)
+            "export-csv" => (1_800, 0)
+            "deliver" => (300, 35)
+            "render" => (2_500, 0)
+            _ => (600, 0)
+        }
+        let _ = try std.tasks.sleep(std.time.millis(ms))
+        if chance(failures) { return .Fail(if job.name == "deliver" { "POST https://hooks.example.com/orders answered 503 Service Unavailable" } else { "The mail server closed the connection" }) }
+        .Complete("{\"ok\":true,\"rows\":128}")
+    }
+}
+
+/// True in about `percent` of 100 calls.
+priv fn chance(percent: u64) -> bool needs { std.sys.Random } { (std.sys.Random.bytes(1) ?? [99])[0].to_u64() * 100 / 256 < percent }
+
+priv fn payload(n: u64) -> str {
+    "{\"customer\":{\"id\":${4000 + n},\"name\":\"Customer $n\",\"password\":\"hunter$n\"},\"locale\":\"en\",\"items\":[{\"sku\":\"A-$n\",\"count\":2}]}"
+}
+
+priv fn job(name: str, n: u64, options: bloodmq.JobOptions) -> bloodmq.NewJob {
+    bloodmq.NewJob { name: name.clone(), data: payload(n), options: options.clone() }
+}
+
+priv fn seed() needs { bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random } fails { bloodmq.Error } {
+    let mail = queue("mail")?
+    mail.upsert_schedule(bloodmq.Schedule { id: "weekly-digest", cadence: .Cron { pattern: "0 9 * * 1", zone: "Europe/Oslo" }, job: job("digest", 1, bloodmq.JobOptions {}) })?
+    mail.upsert_schedule(bloodmq.Schedule { id: "heartbeat", cadence: .Every(15_000), job: job("welcome", 1, bloodmq.JobOptions {}) })?
+    if queue("import")?.counts()?.waiting == 0 {
+        for n in 0..70 { let _ = queue("import")?.add(job("parse-row", n, bloodmq.JobOptions {}))? }
+        queue("import")?.pause()?
+    }
+    let children: Vec<bloodmq.Child> = []
+    for n in 0..4 { children.push(bloodmq.Child { flow: bloodmq.Flow { queue: queue("video")?, job: job("render", n, bloodmq.JobOptions {}) }, on_failure: .FailParent }) }
+    let _ = bloodmq.add_flow(bloodmq.Flow { queue: queue("video")?, job: job("join-parts", 9, bloodmq.JobOptions {}), children })?
+}
+
+/// Adds jobs until the program stops.
+priv fn produce(stop: std.tasks.CancelSource) needs { bloodmq.Store, std.sys.Clock, std.tasks.Tasks } fails { bloodmq.Error } {
+    let n: u64 = 0
+    while !stop.is_cancelled() {
+        n += 1
+        let _ = queue("mail")?.add(job(if n % 3 == 0 { "receipt" } else { "welcome" }, n, bloodmq.JobOptions { attempts: 3, backoff: .Exponential { delay_ms: 20_000, jitter: 0.2 } }))?
+        // One worker needs 1.8 s for each of these, so this queue falls behind.
+        let _ = queue("export")?.add(job("export-csv", n, bloodmq.JobOptions { priority: n % 4 }))?
+        if n % 4 == 0 { let _ = queue("webhooks")?.add(job("deliver", n, bloodmq.JobOptions { attempts: 2, backoff: .Fixed { delay_ms: 3_000, jitter: 0.0 } }))? }
+        let _ = try std.tasks.sleep(std.time.millis(900))
+    }
+}
+
+priv fn work(name: str, stop: std.tasks.CancelSource) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    queue(name)?.work(bloodmq.WorkerConfig { name: "demo-1" }, stop)?
+}
+
+priv fn run() needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, http.App, std.sys.Clock, std.sys.Host, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    seed()?
+    let stop = std.tasks.CancelSource.new()
+    let served = scope {
+        let producer = fork { produce(stop)? }
+        let mail = fork { work("mail", stop)? }
+        let export = fork { work("export", stop)? }
+        let webhooks = fork { work("webhooks", stop)? }
+        let video = fork { work("video", stop)? }
+        let failure = serve()
+        stop.cancel()
+        let ends = [
+            std.tasks.Task.join(move producer)
+            std.tasks.Task.join(move mail)
+            std.tasks.Task.join(move export)
+            std.tasks.Task.join(move webhooks)
+            std.tasks.Task.join(move video)
+        ]
+        for end in ends { if end is .Err(e) { std.sys.Stdio.eprintln("a worker stopped: $e") } }
+        failure
+    }
+    std.tasks.CancelSource.close(move stop)
+    if served is .Some(why) { std.sys.Stdio.eprintln(why) }
+}
+
+/// Serves until it cannot, and says why.
+priv fn serve() -> Option<str> needs { http.App, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    try {
+        http.serve(PORT)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some("Port $PORT cannot be used: $kind")
+        _ => .Some("Two routes of the dashboard are the same")
+    }
+}
+
+pub fn main() fails { bloodmq.Error, bloodmq.StoreError } {
+    let url = provide { std.sys.Host } { std.sys.Env.var("REDIS_URL") } ?? "redis://127.0.0.1:6379/0"
+    let ui = bloodmq.ui.Config { prefix: PREFIX }
+    provide {
+        std.sys.Host
+        std.tasks.PoolTasks
+        bloodmq.redis.Server(bloodmq.redis.Config { url })
+        bloodmq.Zones.System
+        bloodmq.Observer.Silent
+        Work
+        // This is for one's own computer: http.serve listens on 127.0.0.1 only.
+        bloodmq.ui.Gate.Everyone(bloodmq.ui.Access.Write)
+        bloodmq.ui.Dashboard(ui)
+    } {
+        std.sys.Stdio.eprintln("http://127.0.0.1:$PORT")
+        run()?
+    }
+}

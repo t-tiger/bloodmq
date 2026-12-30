@@ -1,0 +1,46 @@
+/// A dashboard on its own, for the queues of other programs. Its settings are environment variables:
+///
+///     ACCESS=read     what everyone who reaches it may do: read, or write. Required.
+///     REDIS_URL       redis://127.0.0.1:6379/0 unless set
+///     PORT            8790 unless set
+///     PREFIX          bull unless set
+///     QUEUES          names with commas between them; every queue unless set
+///     REDACT          payload fields to hide, with commas between them, on top of the usual ones
+///     BASE            the path that it lives under, such as /queues
+///
+/// It listens on 127.0.0.1 only. Put a proxy that checks who the reader is in front of it.
+namespace bloodmq.dashboard
+
+priv struct Settings { url: str, port: u16, access: bloodmq.ui.Access, ui: bloodmq.ui.Config }
+
+priv fn words(name: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for w in (std.sys.Env.var(name) ?? "").split(",") { if w.trim().len() > 0 { out.push(w.trim()) } }
+    out
+}
+
+priv fn settings() -> Settings needs { std.sys.Env } fails { bloodmq.Error } {
+    let access = match std.sys.Env.var("ACCESS") ?? "" {
+        "read" => bloodmq.ui.Access.Read
+        "write" => bloodmq.ui.Access.Write
+        _ => fail .Invalid("set ACCESS to read or write")
+    }
+    let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "8790") ?? 0
+    if port == 0 || port > 65_535 { fail .Invalid("PORT is not a port") }
+    let redact = bloodmq.ui.default_redact()
+    for w in words("REDACT") { redact.push(w.clone()) }
+    Settings {
+        url: std.sys.Env.var("REDIS_URL") ?? "redis://127.0.0.1:6379/0"
+        port: port.to_u16()
+        access
+        ui: bloodmq.ui.Config { base: std.sys.Env.var("BASE") ?? "", prefix: std.sys.Env.var("PREFIX") ?? "bull", queues: words("QUEUES"), redact }
+    }
+}
+
+pub fn main() fails { bloodmq.Error, bloodmq.StoreError, http.RouteConflict, std.sys.IoError } {
+    let s = provide { std.sys.Host } { settings()? }
+    provide { std.sys.Host, bloodmq.redis.Server(bloodmq.redis.Config { url: s.url }), bloodmq.ui.Gate.Everyone(s.access), bloodmq.ui.Dashboard(s.ui) } {
+        std.sys.Stdio.eprintln("http://127.0.0.1:${s.port}${s.ui.base}")
+        http.serve(s.port)?
+    }
+}

@@ -1,0 +1,158 @@
+/// A bounded set of Redis connections, shared by tasks. A connection serves one task at a time and
+/// is closed as soon as its state is in doubt.
+namespace bloodmq.redis
+
+pub struct Config {
+    /// `redis://user:password@host:port/db`. `rediss://` uses Blood's unaudited TLS.
+    url: str
+    /// Most connections for ordinary calls. Each idle worker holds one more.
+    max_connections: u64 = 16
+    /// Longest wait for a free connection.
+    acquire_timeout_ms: u64 = 5_000
+    /// Longest wait for the answer to an ordinary call.
+    call_timeout_ms: u64 = 10_000
+    /// Refuse a server that may evict jobs (STO-03).
+    require_noeviction: bool = true
+}
+
+/// Longest single blocking wait, so that a dead connection is noticed.
+priv const MAX_BLOCK_MS: u64 = 10_000
+priv const BLOCK_SLACK_MS: u64 = 5_000
+priv const MAX_WAITING_CONNECTIONS: u64 = 256
+/// A connection idle for longer is checked with `PING` before it is used again. A call that fails
+/// may have run, so finding a dead connection first avoids that doubt.
+priv const PROBE_AFTER_NS: u64 = 15_000_000_000
+
+priv linear struct Idle {
+    priv client: redis.Client
+    priv since_ns: u64
+}
+
+/// Connections with the same settings.
+priv struct Lane {
+    priv config: redis.Config
+    priv acquire_timeout_ms: u64
+    priv permits: std.sync.Shared<std.sync.Semaphore>
+    priv idle: std.sync.Shared<std.sync.Mutex<Vec<Idle>>>
+}
+
+/// Connections for calls, and separate ones for blocking waits, whose timeouts differ.
+pub struct Pool {
+    priv calls: Lane
+    priv waits: Lane
+}
+
+/// A server that is starting, busy or changing roles refuses calls that would work a moment later.
+priv fn refusal(e: redis.ServerError) -> bloodmq.StoreError {
+    for word in ["LOADING", "BUSY ", "READONLY", "MASTERDOWN", "CLUSTERDOWN", "TRYAGAIN"] {
+        if e.raw.starts_with(word) { return .Unavailable(e.raw.clone()) }
+    }
+    .Server(e.raw.clone())
+}
+
+pub fn to_store_error(e: redis.Error) -> bloodmq.StoreError {
+    match e {
+        .Timeout(_) => .Timeout
+        .Server(s) => refusal(s)
+        // The server closed the connection before it answered.
+        .Protocol(.UnexpectedEof) => .Unavailable("connection closed")
+        .Protocol(p) => .Protocol("$p")
+        .TypeMismatch { expected, got } => .Protocol("expected $expected, got $got")
+        .BufferLimit(what) => .Protocol("reply too large: $what")
+        .Unsupported(what) => .Protocol(what.clone())
+        .Config(what) => .Unavailable("configuration: $what")
+        .Auth(_) => .Unavailable("authentication failed")
+        .Io(what) => .Unavailable(what.clone())
+        .Tls(what) => .Unavailable("TLS: $what")
+        .Closed => .Unavailable("connection closed")
+    }
+}
+
+priv fn lane_new(move config: redis.Config, size: u64, acquire_timeout_ms: u64) -> Lane {
+    Lane {
+        config: move config
+        acquire_timeout_ms
+        permits: std.sync.Shared.new(std.sync.Semaphore.new(size))
+        idle: std.sync.Shared.new_mutex(Vec.new_linear<Idle>())
+    }
+}
+
+/// Checks `config` without connecting.
+pub fn Pool.new(config: Config) -> Pool fails { bloodmq.StoreError } {
+    if config.max_connections == 0 { fail .Unavailable("configuration: max_connections must be at least 1") }
+    let base = try { redis.Config.from_url(config.url)? } catch { e => fail to_store_error(e) }
+    let calls = redis.Config { read_timeout_ms: config.call_timeout_ms, write_timeout_ms: config.call_timeout_ms, client_name: "bloodmq", ..base.clone() }
+    let waits = redis.Config { read_timeout_ms: MAX_BLOCK_MS + BLOCK_SLACK_MS, ..calls.clone() }
+    Pool {
+        calls: lane_new(move calls, config.max_connections, config.acquire_timeout_ms)
+        waits: lane_new(move waits, MAX_WAITING_CONNECTIONS, config.acquire_timeout_ms)
+    }
+}
+
+priv fn close_all(move idle: Vec<Idle>) needs { std.sys.Net, std.sys.Poll } {
+    for one in move idle {
+        let Idle { client, .. } = move one
+        client.close()
+    }
+}
+
+priv fn lane_close(move lane: Lane) needs { std.sys.Net, std.sys.Poll } {
+    let Lane { permits, idle, .. } = move lane
+    std.sync.Shared.release(move permits)
+    std.sync.Shared.release_mutex_with(move idle, { move rest => close_all(move rest) })
+}
+
+/// Closes every idle connection. No call may be running.
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+    let Pool { calls, waits } = move p
+    lane_close(move calls)
+    lane_close(move waits)
+}
+
+priv fn take_idle(lane: Lane) -> Option<Idle> {
+    std.sync.Shared.with_mutex(lane.idle, { mut v => v.try_pop() })
+}
+
+priv fn give_back(lane: Lane, move client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if client.is_closed() {
+        client.close()
+        // Whatever cut this connection probably cut the idle ones too.
+        while take_idle(lane) is .Some(one) {
+            let Idle { client: other, .. } = move one
+            other.close()
+        }
+    } else {
+        let one = Idle { client: move client, since_ns: std.sys.Clock.now() }
+        std.sync.Shared.with_mutex(lane.idle, { mut v => v.push_linear(move one) })
+    }
+    std.sync.Shared.with(lane.permits, { s => s.release(1) })
+}
+
+priv fn connect(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+    try { redis.Client.connect(lane.config)? } catch { e => fail to_store_error(e) }
+}
+
+/// A connection that answered recently, or a new one.
+priv fn live_client(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+    while true {
+        let .Some(one) = take_idle(lane) else { break }
+        let Idle { client, since_ns } = move one
+        if std.sys.Clock.now() < std.u64.saturating_add(since_ns, PROBE_AFTER_NS) { return move client }
+        let pong = try client.ping()
+        if pong is .Ok(_) { return move client }
+        client.close()
+    }
+    connect(lane)?
+}
+
+priv fn take(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+    let got = std.sync.Shared.with(lane.permits, { s => s.acquire_timeout(1, std.time.millis(lane.acquire_timeout_ms.to_i64())) })
+    if !got { fail .Timeout }
+    match move (try live_client(lane)) {
+        .Ok(client) => move client
+        .Err(e) => {
+            std.sync.Shared.with(lane.permits, { s => s.release(1) })
+            fail e
+        }
+    }
+}

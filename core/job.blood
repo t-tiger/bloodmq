@@ -1,0 +1,307 @@
+namespace bloodmq
+
+/// Highest value of `JobOptions.priority`.
+pub const MAX_PRIORITY: u64 = 2_097_151
+/// Longest wait that a backoff produces.
+pub const MAX_BACKOFF_MS: u64 = 86_400_000
+
+/// How long to wait before the next attempt. `jitter` is a fraction from 0 to 1, and shortens a
+/// wait by at most that much, so that jobs that failed together do not return together.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Backoff {
+    None
+    Fixed { delay_ms: u64, jitter: f64 }
+    /// `delay_ms`, then twice as long after each failure, up to `MAX_BACKOFF_MS`.
+    Exponential { delay_ms: u64, jitter: f64 }
+}
+
+/// How many finished jobs to keep. The record of a job with a custom id is also what stops the
+/// same id from being added again.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Keep {
+    All
+    None
+    Last(u64)
+    /// At most `count` jobs, none older than `age_s` seconds.
+    Recent { age_s: u64, count: u64 }
+}
+
+/// Holds one job for `id` at a time.
+@derive(Eq, Show, std.Json)
+pub struct Dedup {
+    id: str
+    /// How long the id is held, whatever happens to the job. Zero holds it until the job finishes.
+    ttl_ms: u64 = 0
+    /// Restart the TTL each time that a job is turned away.
+    extend: bool = false
+    /// Replace the held job with the new one while the held job is delayed.
+    replace: bool = false
+}
+
+@derive(std.Json)
+pub struct JobOptions {
+    /// An id of your own, which a second job cannot reuse. Empty means that the queue numbers the job.
+    id: str = ""
+    delay_ms: u64 = 0
+    /// Lower runs first. Zero means none, and runs before every other priority.
+    priority: u64 = 0
+    /// How many times the job may run in all.
+    attempts: u64 = 1
+    backoff: Backoff = .None
+    /// Put the job ahead of those that are waiting.
+    lifo: bool = false
+    dedup: Option<Dedup> = .None
+    /// `.None` leaves the choice to the worker.
+    keep_completed: Option<Keep> = .None
+    /// `.None` leaves the choice to the worker.
+    keep_failed: Option<Keep> = .None
+}
+
+/// A job to add. `data` is JSON.
+@derive(std.Json)
+pub struct NewJob {
+    name: str
+    data: str
+    options: JobOptions = JobOptions {}
+}
+
+/// A job whose payload is `payload` as JSON.
+pub fn NewJob.of<T: std.Json>(name: str, payload: T) -> NewJob {
+    NewJob { name: name.clone(), data: std.json.encode(payload) }
+}
+
+pub fn NewJob.with(job: NewJob, options: JobOptions) -> NewJob {
+    NewJob { options: options.clone(), ..job.clone() }
+}
+
+/// What `Queue.add` did. Each variant carries the id of the job that is in the queue.
+@derive(Eq, Show)
+pub enum Added {
+    Created(str)
+    /// A job with this custom id already exists. Nothing was added.
+    Duplicate(str)
+    /// This job holds the deduplication id. Nothing was added.
+    Deduplicated(str)
+}
+
+pub fn Added.id(a: Added) -> str {
+    match a { .Created(id) | .Duplicate(id) | .Deduplicated(id) => id.clone() }
+}
+
+@derive(Eq, Show)
+pub struct ParentRef {
+    id: str
+    /// `<prefix>:<queue>`
+    queue: str
+}
+
+/// A job as Redis holds it.
+@derive(Eq)
+pub struct Job {
+    id: str
+    name: str
+    /// JSON
+    data: str
+    /// The options as JSON, in the peer's format.
+    options: str
+    added_ms: u64
+    delay_ms: u64 = 0
+    priority: u64 = 0
+    /// Attempts that ended in success or failure.
+    attempts_made: u64 = 0
+    /// Times that a worker started the job, including those that did not use an attempt.
+    attempts_started: u64 = 0
+    /// Times that the job was taken back from a worker that had stopped renewing its lock.
+    stalled: u64 = 0
+    /// JSON
+    progress: Option<str> = .None
+    started_ms: Option<u64> = .None
+    finished_ms: Option<u64> = .None
+    failed_reason: Option<str> = .None
+    /// One entry for each failure, oldest first.
+    traces: Vec<str> = []
+    /// JSON
+    result: Option<str> = .None
+    parent: Option<ParentRef> = .None
+    scheduler_id: Option<str> = .None
+    dedup_id: Option<str> = .None
+    /// The name of the worker that last started the job.
+    worker: Option<str> = .None
+    priv deferred_failure: Option<str> = .None
+}
+
+/// The payload as `T`.
+pub fn Job.payload<T: std.Json>(j: Job) -> T fails { std.json.Bad } { std.json.decode<T>(j.data)? }
+
+priv fn Backoff.json(b: Backoff) -> Option<std.json.Value> {
+    let (kind, delay_ms, jitter) = match b {
+        .None => return .None
+        .Fixed { delay_ms, jitter } => ("fixed", delay_ms, jitter)
+        .Exponential { delay_ms, jitter } => ("exponential", delay_ms, jitter)
+    }
+    let o = std.json.object()
+    o.push("type", json_str(kind))
+    o.push("delay", json_u64(delay_ms))
+    if jitter > 0.0 { o.push("jitter", std.json.Value.from_f64(jitter)) }
+    .Some(o.finish())
+}
+
+priv fn backoff_of(v: std.json.Value) -> Backoff {
+    if v.as_u64() is .Some(delay_ms) { return .Fixed { delay_ms, jitter: 0.0 } }
+    let delay_ms = v.get_view("delay").and_then({ move d => d.as_u64() }) ?? 0
+    let jitter = v.get_view("jitter").and_then({ move d => d.as_f64() }) ?? 0.0
+    let kind = v.get_view("type").and_then({ move d => d.as_str() }) ?? ""
+    if kind == "exponential" { .Exponential { delay_ms, jitter } } else if delay_ms == 0 { .None } else { .Fixed { delay_ms, jitter } }
+}
+
+/// The wait after failure number `failures`, where `unit` is a random number from 0 to 1.
+pub fn Backoff.wait_ms(b: Backoff, failures: u64, unit: f64) -> u64 {
+    let (full, jitter) = match b {
+        .None => return 0
+        .Fixed { delay_ms, jitter } => (delay_ms, jitter)
+        .Exponential { delay_ms, jitter } => {
+            let wait = std.num.min(delay_ms, MAX_BACKOFF_MS)
+            for _ in 1..std.num.min(std.num.max(failures, 1), 64) { wait = std.num.min(wait * 2, MAX_BACKOFF_MS) }
+            (wait, jitter)
+        }
+    }
+    let capped = std.num.min(full, MAX_BACKOFF_MS)
+    if jitter <= 0.0 { return capped }
+    let least = capped.to_f64() * (1.0 - std.f64.min(jitter, 1.0))
+    (least + (capped.to_f64() - least) * unit).to_u64()
+}
+
+priv fn Keep.json(k: Keep) -> std.json.Value {
+    match k {
+        .All => .Bool { value: false }
+        .None => .Bool { value: true }
+        .Last(n) => json_u64(n)
+        .Recent { age_s, count } => {
+            let o = std.json.object()
+            o.push("age", json_u64(age_s))
+            o.push("count", json_u64(count))
+            o.finish()
+        }
+    }
+}
+
+/// The form that the finishing script reads, from the job's own option or the worker's.
+priv fn keep_for_script(option: Option<view std.json.Value>, fallback: Keep) -> std.json.Value {
+    let chosen = fallback
+    if option is .Some(v) {
+        if v.is_object() { return v.to_owned() }
+        if v.as_u64() is .Some(n) { chosen = .Last(n) }
+        if v.as_bool() is .Some(b) { chosen = if b { .None } else { .All } }
+    }
+    let o = std.json.object()
+    match chosen {
+        .All => o.push("count", std.json.Value.from_i64(-1))
+        .None => o.push("count", json_u64(0))
+        .Last(n) => o.push("count", json_u64(n))
+        .Recent { age_s, count } => {
+            o.push("age", json_u64(age_s))
+            o.push("count", json_u64(count))
+        }
+    }
+    o.finish()
+}
+
+priv fn all_digits(s: str) -> bool { s.len() > 0 && std.bytes.of_str(s).all({ b => b >= 48 && b <= 57 }) }
+
+priv fn check_job(job: NewJob, max_payload_bytes: u64) fails { Error } {
+    let o = job.options
+    if o.id.len() > 0 {
+        if o.id.contains(":") { fail .Invalid("a job id must not contain ':'") }
+        if all_digits(o.id) { fail .Invalid("a job id must not be all digits, because the queue makes such ids") }
+        if is_reserved(o.id) { fail .Invalid("the job id '${o.id}' is the name of a part of the queue") }
+    }
+    if o.priority > MAX_PRIORITY { fail .Invalid("priority must be at most $MAX_PRIORITY") }
+    if o.attempts == 0 { fail .Invalid("attempts must be at least 1") }
+    if o.dedup is .Some(d) {
+        if d.id.len() == 0 { fail .Invalid("a deduplication id must not be empty") }
+        if d.extend && d.ttl_ms == 0 { fail .Invalid("extend needs a ttl_ms") }
+    }
+    if job.data.len() > max_payload_bytes { fail .Invalid("the payload has ${job.data.len()} bytes and the limit is $max_payload_bytes") }
+    try { let _ = std.json.Doc.parse(job.data)? } catch { _ => fail .Invalid("the payload is not valid JSON") }
+}
+
+priv fn options_json(o: JobOptions) -> std.json.ObjectBuilder {
+    let out = std.json.object()
+    if o.id.len() > 0 { out.push("jobId", json_str(o.id)) }
+    if o.delay_ms > 0 { out.push("delay", json_u64(o.delay_ms)) }
+    if o.priority > 0 { out.push("priority", json_u64(o.priority)) }
+    out.push("attempts", json_u64(o.attempts))
+    if o.backoff.json() is .Some(b) { out.push("backoff", b) }
+    if o.lifo { out.push("lifo", .Bool { value: true }) }
+    if o.keep_completed is .Some(k) { out.push("removeOnComplete", k.json()) }
+    if o.keep_failed is .Some(k) { out.push("removeOnFail", k.json()) }
+    if o.dedup is .Some(d) {
+        let de = std.json.object()
+        de.push("id", json_str(d.id))
+        if d.ttl_ms > 0 { de.push("ttl", json_u64(d.ttl_ms)) }
+        if d.extend { de.push("extend", .Bool { value: true }) }
+        if d.replace { de.push("replace", .Bool { value: true }) }
+        out.push("de", de.finish())
+    }
+    out
+}
+
+priv fn some_text(s: str) -> Option<str> { if s.len() == 0 { .None } else { .Some(s.clone()) } }
+
+/// Reads a job from the fields and values of its hash.
+priv fn job_of_fields(id: str, fields: Vec<Reply>) -> Job {
+    let j = Job { id: id.clone(), name: "", data: "{}", options: "{}", added_ms: 0 }
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let field = fields[i].as_text() ?? ""
+        let value = fields[i + 1].as_text() ?? ""
+        i += 2
+        match field {
+            "name" => j.name = value
+            "data" => j.data = value
+            "opts" => j.options = value
+            "timestamp" => j.added_ms = parse_ms(value) ?? 0
+            "delay" => j.delay_ms = parse_ms(value) ?? 0
+            "priority" => j.priority = parse_ms(value) ?? 0
+            "atm" => j.attempts_made = parse_ms(value) ?? 0
+            "ats" => j.attempts_started = parse_ms(value) ?? 0
+            "stc" => j.stalled = parse_ms(value) ?? 0
+            "progress" => j.progress = some_text(value)
+            "processedOn" => j.started_ms = parse_ms(value)
+            "finishedOn" => j.finished_ms = parse_ms(value)
+            "failedReason" => j.failed_reason = .Some(value)
+            "stacktrace" => j.traces = parse_strings(value)
+            "returnvalue" => j.result = .Some(value)
+            "parent" => j.parent = parse_parent(value)
+            "rjk" => j.scheduler_id = some_text(value)
+            "deid" => j.dedup_id = some_text(value)
+            "pb" => j.worker = some_text(value)
+            "defa" => j.deferred_failure = some_text(value)
+            _ => ()
+        }
+    }
+    j
+}
+
+/// Lua may have written a number with a fraction or an exponent.
+priv fn parse_ms(s: str) -> Option<u64> {
+    let whole: Option<u64> = try std.num.parse_u64(s)
+    if whole is .Some(_) { return whole }
+    let part: Option<f64> = try std.num.parse_f64(s)
+    match part {
+        .Some(x) if x >= 0.0 && x < 9.0e15 => .Some(x.to_u64())
+        _ => .None
+    }
+}
+
+priv fn parse_strings(s: str) -> Vec<str> { std.json.decode<Vec<str>>(s) ?? [] }
+
+priv fn parse_parent(s: str) -> Option<ParentRef> {
+    let v = std.json.Value.parse(s) ?? .Null
+    let id = v.get_view("id").and_then({ move x => x.as_str() })
+    let queue = v.get_view("queueKey").and_then({ move x => x.as_str() })
+    match (id, queue) {
+        (.Some(id), .Some(queue)) => .Some(ParentRef { id, queue })
+        _ => .None
+    }
+}

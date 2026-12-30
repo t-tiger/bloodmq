@@ -1,0 +1,312 @@
+namespace bloodmq.tests
+
+/// RUN-01 a worker runs jobs and stores their results
+pub fn runs_jobs(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("sum", ["ok:42"]))?.id()
+    work_until(q, quick(), 1)?
+    let done = must_get(q, id)?
+    assert done.result == .Some("42")
+    assert done.attempts_made == 1
+    assert done.finished_ms is .Some(_)
+    assert q.state(id)? == .Some(bloodmq.JobState.Completed)
+}
+
+/// RET-01 a failure is retried until the attempts are used up
+pub fn retries(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let recovers = q.add(job("recovers", ["fail:one", "fail:two", "ok:3"]).with(bloodmq.JobOptions { attempts: 3 }))?.id()
+    let gives_up = q.add(job("gives-up", ["fail:no"]).with(bloodmq.JobOptions { attempts: 2 }))?.id()
+    let once = q.add(job("once", ["fail:never again"]))?.id()
+    work_until(q, quick(), 3)?
+    assert q.state(recovers)? == .Some(bloodmq.JobState.Completed)
+    assert q.state(gives_up)? == .Some(bloodmq.JobState.Failed)
+    assert q.state(once)? == .Some(bloodmq.JobState.Failed)
+    assert count_runs("recovers") == 3
+    assert count_runs("gives-up") == 2
+    assert count_runs("once") == 1
+}
+
+/// RUN-02 a worker runs at most `concurrency` jobs at once
+pub fn concurrency(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    for i in 0..9 { let _ = q.add(job("j$i", ["sleep:60 ok:1"]))? }
+    let config = quick()
+    config.concurrency = 3
+    work_until(q, config, 9)?
+    assert most_at_once() == 3
+}
+
+/// RUN-02 a worker refuses a concurrency that it cannot reach
+pub fn concurrency_range(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let stop = std.tasks.CancelSource.new()
+    // Stopped already, so a worker that starts all the same ends at once.
+    stop.cancel()
+    let none = try q.work(bloodmq.WorkerConfig { concurrency: 0 }, stop)
+    let most = try q.work(bloodmq.WorkerConfig { concurrency: 64 }, stop)
+    let more = try q.work(bloodmq.WorkerConfig { concurrency: 65 }, stop)
+    std.tasks.CancelSource.close(move stop)
+    assert is_invalid(none)
+    assert most is .Ok(_)
+    assert is_invalid(more)
+}
+
+/// RUN-03 an idle worker starts a new job at once
+pub fn wakes_up(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let config = quick()
+    config.idle_wait_ms = 4_000
+    config.concurrency = 4
+    let stop = std.tasks.CancelSource.new()
+    let (ended, added_ms, waited) = scope {
+        let worker = fork { q.work(config, stop)? }
+        nap(300)
+        let added_ms = clock_ms()
+        let _added = try q.add(job("quick", ["ok:1"]))
+        let waited = try wait_finished(q, 1)
+        stop.cancel()
+        (std.tasks.Task.join(move worker), added_ms, waited)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    waited?
+    assert nth_run("quick", 0)?.from_ms - added_ms < 250
+}
+
+/// RUN-04 a job that outlasts its lock runs once
+pub fn renews(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("long", ["sleep:1800 ok:1"]))?.id()
+    let config = quick()
+    config.stalled_check_ms = 300
+    work_pair(q, config, config, 1)?
+    assert count_runs("long") == 1
+    let done = must_get(q, id)?
+    assert done.stalled == 0
+    assert done.result == .Some("1")
+}
+
+/// RUN-05 a job whose lock is lost is cancelled and its result is discarded
+pub fn loses_lock(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("taken", ["sleep:3000 ok:1", "ok:2"]))?.id()
+    let config = quick()
+    config.stalled_check_ms = 100
+    let stop = std.tasks.CancelSource.new()
+    let (ended, waited, cut) = scope {
+        let worker = fork { q.work(config, stop)? }
+        nap(150)
+        let lock = q.key("$id:lock")
+        let cut = try bloodmq.Store.call(.Command([.Text("DEL"), .Text(lock)]))
+        let waited = try wait_finished(q, 1)
+        stop.cancel()
+        (std.tasks.Task.join(move worker), waited, cut)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    waited?
+    assert cut == .Ok(bloodmq.Reply.Int(1))
+    assert nth_run("taken", 0)?.cancelled
+    assert Journal.events().contains(bloodmq.Event.LockLost { queue: q.name(), id: id.clone(), name: "taken" })
+    assert must_get(q, id)?.result == .Some("2")
+}
+
+/// Leaves a job as a worker does that died while running it.
+priv fn abandon(q: bloodmq.Queue) needs { bloodmq.Store } fails { bloodmq.Error } {
+    let r = try bloodmq.Store.call(.Command([.Text("RPOPLPUSH"), .Text(q.key("wait")), .Text(q.key("active"))]))
+    if r is .Err(e) { fail .Store(e) }
+}
+
+/// RUN-06 a job whose worker died runs again
+pub fn recovers(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("orphan", ["ok:1"]))?.id()
+    abandon(q)?
+    let config = quick()
+    config.stalled_check_ms = 100
+    work_until(q, config, 1)?
+    assert q.state(id)? == .Some(bloodmq.JobState.Completed)
+    assert must_get(q, id)?.stalled == 1
+    assert Journal.events().contains(bloodmq.Event.Stalled { queue: q.name(), id })
+}
+
+/// RUN-06 a job that keeps losing its worker fails
+pub fn gives_up(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("poison", ["ok:1"]))?.id()
+    abandon(q)?
+    let config = quick()
+    config.stalled_check_ms = 100
+    config.max_stalled = 0
+    work_until(q, config, 1)?
+    assert q.state(id)? == .Some(bloodmq.JobState.Failed)
+    assert count_runs("poison") == 0
+}
+
+/// RUN-07 a job past its timeout is cancelled and can be retried
+pub fn times_out(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let retried = q.add(job("slow-once", ["sleep:4000 ok:1", "ok:2"]).with(bloodmq.JobOptions { attempts: 2 }))?.id()
+    let failed = q.add(job("slow", ["sleep:4000 ok:1"]))?.id()
+    let config = quick()
+    config.timeout = .After(150)
+    work_until(q, config, 2)?
+    assert nth_run("slow-once", 0)?.cancelled
+    assert must_get(q, retried)?.result == .Some("2")
+    assert q.state(failed)? == .Some(bloodmq.JobState.Failed)
+    assert must_get(q, failed)?.failed_reason == .Some("the job ran longer than its limit")
+}
+
+/// RUN-08 a stop lets running jobs finish and starts no others
+pub fn stops_gently(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let running = q.add(job("running", ["sleep:300 ok:1"]))?.id()
+    let waiting = q.add(job("waiting", ["ok:1"]))?.id()
+    let stop = std.tasks.CancelSource.new()
+    let ended = scope {
+        let worker = fork { q.work(quick(), stop)? }
+        nap(100)
+        stop.cancel()
+        std.tasks.Task.join(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    assert q.state(running)? == .Some(bloodmq.JobState.Completed)
+    assert q.state(waiting)? == .Some(bloodmq.JobState.Waiting)
+    assert Journal.runs().len() == 1
+}
+
+/// RUN-08 after the grace period a job is cancelled and goes back without using an attempt
+pub fn stops_firmly(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("long", ["sleep:4000 ok:1"]))?.id()
+    let config = quick()
+    config.grace_ms = 100
+    let stop = std.tasks.CancelSource.new()
+    let before = clock_ms()
+    let ended = scope {
+        let worker = fork { q.work(config, stop)? }
+        nap(100)
+        stop.cancel()
+        std.tasks.Task.join(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    assert clock_ms() - before < 1_500
+    assert nth_run("long", 0)?.cancelled
+    assert q.state(id)? == .Some(bloodmq.JobState.Waiting)
+    assert must_get(q, id)?.attempts_made == 0
+    assert Journal.events().contains(bloodmq.Event.Returned { queue: q.name(), id, name: "long" })
+}
+
+/// RET-02 retries wait as the backoff says
+pub fn backs_off(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(job("fixed", ["fail:x"]).with(bloodmq.JobOptions { attempts: 3, backoff: .Fixed { delay_ms: 200, jitter: 0.0 } }))?
+    let _ = q.add(job("doubling", ["fail:x"]).with(bloodmq.JobOptions { attempts: 3, backoff: .Exponential { delay_ms: 150, jitter: 0.0 } }))?
+    let config = quick()
+    config.concurrency = 2
+    work_until(q, config, 2)?
+    let waits: Vec<(str, u64, u64)> = [("fixed", 200, 200), ("doubling", 150, 300)]
+    for (name, first, second) in waits {
+        let one = nth_run(name, 1)?.from_ms - nth_run(name, 0)?.to_ms
+        let two = nth_run(name, 2)?.from_ms - nth_run(name, 1)?.to_ms
+        assert one >= first
+        assert one < first + 140
+        assert two >= second
+        assert two < second + 140
+    }
+}
+
+/// RET-03 a permanent failure is not retried
+pub fn dead_at_once(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("dead", ["dead:no-such-user"]).with(bloodmq.JobOptions { attempts: 5 }))?.id()
+    work_until(q, quick(), 1)?
+    assert count_runs("dead") == 1
+    assert q.state(id)? == .Some(bloodmq.JobState.Failed)
+    assert must_get(q, id)?.failed_reason == .Some("no-such-user")
+}
+
+/// RET-04 a handler can put a job off without using an attempt
+pub fn puts_off(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("later", ["delay:300", "delay:0", "ok:1"]))?.id()
+    work_until(q, quick(), 1)?
+    assert nth_run("later", 1)?.from_ms - nth_run("later", 0)?.to_ms >= 300
+    let done = must_get(q, id)?
+    assert done.result == .Some("1")
+    assert done.attempts_made == 1
+    assert done.attempts_started == 3
+}
+
+/// RET-05 a handler can pause the queue for a while without using an attempt
+pub fn holds_queue(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("limited", ["limit:500", "ok:1"]))?.id()
+    let _ = q.add(job("other", ["ok:1"]))?
+    work_until(q, quick(), 2)?
+    let until = nth_run("limited", 0)?.to_ms + 490
+    assert nth_run("limited", 1)?.from_ms >= until
+    assert nth_run("other", 0)?.from_ms >= until
+    assert must_get(q, id)?.attempts_made == 1
+}
+
+/// LIM-01 a limiter holds for all workers together
+pub fn rate(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    for i in 0..6 { let _ = q.add(job("j$i", ["ok:1"]))? }
+    let config = quick()
+    config.concurrency = 3
+    config.limiter = .Some(bloodmq.Limiter { max: 2, duration_ms: 400 })
+    work_pair(q, config, config, 6)?
+    let starts = Journal.runs().map({ r => r.from_ms })
+    starts.sort()
+    assert starts[2] - starts[0] >= 390
+    assert starts[4] - starts[2] >= 390
+    assert starts[5] - starts[0] < 1_800
+}
+
+/// LIM-02 global concurrency holds for all workers together
+pub fn global_limit(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    q.set_global_concurrency(.Some(2))?
+    for i in 0..8 { let _ = q.add(job("j$i", ["sleep:60 ok:1"]))? }
+    let config = quick()
+    config.concurrency = 4
+    work_pair(q, config, config, 8)?
+    assert most_at_once() == 2
+}
+
+/// KEE-01 finished jobs are kept by count or not at all, separately for each kind
+pub fn keeps_count(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    for i in 0..4 { let _ = q.add(job("good$i", ["ok:$i"]).with(bloodmq.JobOptions { id: "good-$i" }))? }
+    let _ = q.add(job("gone", ["ok:1"]).with(bloodmq.JobOptions { id: "gone", keep_completed: .Some(.None) }))?
+    for i in 0..3 { let _ = q.add(job("bad$i", ["fail:$i"]).with(bloodmq.JobOptions { id: "bad-$i" }))? }
+    let config = quick()
+    config.keep_completed = .Last(2)
+    config.keep_failed = .Last(3)
+    work_until(q, config, 5)?
+    assert q.ids(.Completed, 0, 10)? == ["good-3", "good-2"]
+    assert q.ids(.Failed, 0, 10)? == ["bad-2", "bad-1", "bad-0"]
+    assert q.get("gone")? is .None
+    assert q.get("good-0")? is .None
+}
+
+/// KEE-01 finished jobs are kept by age
+pub fn keeps_age(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let config = quick()
+    config.keep_completed = .Recent { age_s: 1, count: 100 }
+    let _ = q.add(job("old", ["ok:1"]).with(bloodmq.JobOptions { id: "old" }))?
+    work_until(q, config, 1)?
+    nap(2_100)
+    let _ = q.add(job("new", ["ok:1"]).with(bloodmq.JobOptions { id: "new", delay_ms: 1 }))?
+    let stop = std.tasks.CancelSource.new()
+    let ended = scope {
+        let worker = fork { q.work(config, stop)? }
+        while Journal.runs().len() < 2 { nap(10) }
+        nap(50)
+        stop.cancel()
+        std.tasks.Task.join(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    assert q.ids(.Completed, 0, 10)? == ["new"]
+}
+
+/// OBS-01 the observer hears what happens to a job, and never its payload
+pub fn tells(q: bloodmq.Queue) needs { Journal, bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("noisy", ["fail:one", "ok:\"secret\""]).with(bloodmq.JobOptions { attempts: 2 }))?.id()
+    work_until(q, quick(), 1)?
+    let events = Journal.events()
+    let queue = q.name()
+    assert events.len() == 4
+    assert events[0] == bloodmq.Event.Started { queue: queue.clone(), id: id.clone(), name: "noisy", attempt: 1 }
+    assert events[1] == bloodmq.Event.Retrying { queue: queue.clone(), id: id.clone(), name: "noisy", reason: "one", wait_ms: 0 }
+    assert events[2] == bloodmq.Event.Started { queue, id, name: "noisy", attempt: 2 }
+    assert events[3] is .Completed { .. }
+    for e in events { assert !"$e".contains("secret") }
+}

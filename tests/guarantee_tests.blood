@@ -1,0 +1,188 @@
+/// Promises that hold across features.
+namespace bloodmq.tests
+
+/// Runs a worker until nothing waits or runs.
+priv fn work_empty(q: bloodmq.Queue, config: bloodmq.WorkerConfig, step_ms: u64, limit_ms: u64) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    let stop = std.tasks.CancelSource.new()
+    let give_up = clock_ms() + limit_ms
+    let (ended, waited) = scope {
+        let worker = fork { q.work(config, stop)? }
+        let waited = try {
+            while true {
+                let c = q.counts()?
+                if c.waiting + c.active + c.delayed + c.prioritized == 0 { break }
+                if clock_ms() > give_up { fail bloodmq.Error.Invalid("jobs are left") }
+                nap(step_ms)
+            }
+        }
+        stop.cancel()
+        (std.tasks.Task.join(move worker), waited)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    waited?
+}
+
+/// Fails the jobs that are named "bad", and remembers nothing.
+layer Brief: bloodmq.Handler {
+    fn handle(job: bloodmq.Job) -> bloodmq.Outcome { if job.name == "bad" { .Fail("no") } else { .done() } }
+}
+
+test "KEE-02 a worker without settings keeps 1,000 completed and 5,000 failed jobs" {
+    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, bloodmq.Observer.Silent, Brief } {
+        let q = fresh_queue()?
+        let kinds: Vec<(str, u64)> = [("good", 1_020), ("bad", 5_020)]
+        for (name, n) in kinds {
+            let jobs: Vec<bloodmq.NewJob> = []
+            for _ in 0..n { jobs.push(bloodmq.NewJob { name: name.clone(), data: "1" }) }
+            let _ = q.add_all(jobs)?
+        }
+        work_empty(q, bloodmq.WorkerConfig { concurrency: 8 }, 50, 60_000)?
+        assert q.counts()? == bloodmq.Counts { completed: 1_000, failed: 5_000 }
+        // The oldest are the ones that went.
+        assert q.get("1")? is .None
+        assert q.get("1020")? is .Some(_)
+    }
+}
+
+test "STO-05 hours of delays, retries and schedules pass in virtual time (sim)" {
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, TokyoOnly, Notebook, JournalObserver, Scripted } {
+        let q = fresh_queue()?
+        let hour: u64 = 3_600_000
+        let _ = q.add(job("late", ["fail:no", "ok:1"]).with(bloodmq.JobOptions { delay_ms: 5 * hour, attempts: 2, backoff: .Fixed { delay_ms: 2 * hour, jitter: 0.0 } }))?
+        q.upsert_schedule(bloodmq.Schedule { id: "daily", cadence: .Every(3 * hour), limit: .Some(3), job: job("tick", ["ok:1"]) })?
+        let from = clock_ms()
+        work_empty(q, bloodmq.WorkerConfig { idle_wait_ms: hour, stalled_check_ms: 4 * hour }, 600_000, 20 * hour)?
+        assert nth_run("late", 0)?.from_ms - from == 5 * hour
+        assert nth_run("late", 1)?.from_ms - from == 7 * hour
+        assert count_runs("tick") == 3
+    }
+}
+
+/// Every line that reached the log.
+shareable service Lines { fn all() -> str }
+priv fn drop_text(move text: std.sync.Shared<std.sync.Mutex<str>>) { std.sync.Shared.release_mutex(move text) }
+
+layer Captured: std.Log, Lines {
+    let text: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    defer drop_text(move text)
+    fn enabled(level: std.log.Level, target: str) -> bool { true }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) { std.sync.Shared.with_mutex(text, { mut t => t.push("$msg\n") }) }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+    fn all() -> str { std.sync.Shared.with_mutex(text, { t => t.clone() }) }
+}
+
+priv fn hides<T>(r: Result<T, bloodmq.Error>) -> bool {
+    match r {
+        .Ok(_) => false
+        .Err(e) => !"$e".contains("hunter2")
+    }
+}
+
+test "OBS-02 no log line and no error contains a payload or a result" {
+    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Captured, bloodmq.Observer.Log, Notebook, Scripted } {
+        let q = fresh_queue()?
+        let _ = q.add(job("fine", ["ok:\"hunter2\""]))?
+        let _ = q.add(job("again", ["fail:a", "ok:\"hunter2\""]).with(bloodmq.JobOptions { attempts: 2 }))?
+        let _ = q.add(job("dead", ["dead:b", "hunter2"]))?
+        // An answer that is not JSON is the handler's mistake, and the error must not quote it.
+        let _ = q.add(job("broken", ["ok:hunter2-is-not-json"]))?
+        work_until(q, quick(), 4)?
+        let log = Lines.all()
+        for word in ["Started", "Completed", "Retrying", "Failed"] { assert log.contains(word) }
+        assert !log.contains("hunter2")
+        // Refused input.
+        assert hides(try q.add(bloodmq.NewJob { name: "x", data: "{hunter2" }))
+        assert hides(try q.with_max_payload(9).add(bloodmq.NewJob { name: "x", data: "\"hunter2hunter2\"" }))
+        // A key of the wrong type makes Redis itself complain about the call that held the payload.
+        let bad = fresh_queue()?
+        let _ = try bloodmq.Store.call(.Command([.Text("SET"), .Text(bad.key("wait")), .Text("x")]))
+        assert hides(try bad.add(bloodmq.NewJob { name: "x", data: "\"hunter2\"" }))
+    }
+}
+
+/// JSON with the names in order, because a Lua table does not keep the order in which it was filled.
+priv fn in_order(v: std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            let parts: Vec<str> = []
+            for i in 0..keys.len() { parts.push("${keys[i]}:${in_order(values[i])}") }
+            parts.sort()
+            "{${std.text.join(parts, ",")}}"
+        }
+        _ => v.encode()
+    }
+}
+
+priv fn field_text(name: str, value: str) -> str {
+    match name {
+        "timestamp" | "processedOn" | "finishedOn" => name.clone()
+        "opts" | "parent" => "$name=${in_order(std.json.Value.parse(value) ?? .Null)}"
+        _ => "$name=$value"
+    }
+}
+
+/// Everything that a queue holds, without times and lock tokens.
+priv fn picture(q: bloodmq.Queue) -> str needs { bloodmq.Store } fails { bloodmq.Error } {
+    let lines: Vec<str> = []
+    for s in bloodmq.JobState.all() {
+        let ids = q.ids(s, 0, 50)?
+        lines.push("${s.name()} ${std.text.join(ids, " ")}")
+        for id in ids {
+            let .List(fields) = admin(["HGETALL", q.key(id)])? else { continue }
+            let kept: Vec<str> = []
+            for i in 0..fields.len() / 2 { kept.push(field_text(fields[i * 2].as_text() ?? "", fields[i * 2 + 1].as_text() ?? "")) }
+            kept.sort()
+            lines.push(std.text.join(kept, " "))
+        }
+    }
+    for part in ["meta", "de:d"] { lines.push("$part ${admin(["EXISTS", q.key(part)])?.as_int() ?? -1}") }
+    std.text.join(lines, "\n")
+}
+
+/// One of everything, on a queue whose name is the same in both stores.
+priv fn exercise(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { bloodmq.Error } {
+    let _ = q.add_all([job("good", ["ok:{\"n\":1}"]), job("bad", ["fail:x", "fail:y"]).with(bloodmq.JobOptions { attempts: 2 }), job("dead", ["dead:z"])])?
+    work_until(q, bloodmq.WorkerConfig { name: "w", ..quick() }, 3)?
+    let _ = q.add(named("late", bloodmq.JobOptions { delay_ms: 3_600_000, dedup: .Some(bloodmq.Dedup { id: "d" }) }))?
+    let _ = q.add(named("later", bloodmq.JobOptions { delay_ms: 7_200_000, dedup: .Some(bloodmq.Dedup { id: "d" }) }))?
+    let _ = q.add(named("p9", bloodmq.JobOptions { priority: 9 }))?
+    let _ = q.add(named("p2", bloodmq.JobOptions { priority: 2 }))?
+    let _ = q.add(named("w1", bloodmq.JobOptions {}))?
+    let _ = q.add(named("w2", bloodmq.JobOptions { lifo: true }))?
+    let _ = bloodmq.add_flow(parent(q, [leaf(q, "child", "ok:1", .FailParent)]))?
+    q.pause()?
+    q.retry("2")?
+    q.remove("w1")?
+}
+
+test "STO-04 the same work leaves the same data in both stores" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.Zones.System, bloodmq.Observer.Silent } {
+        let name = fresh_queue()?.name()
+        let q = bloodmq.Queue.new(name)?
+        let real = provide { bloodmq.redis.Server(test_config()), Notebook, Scripted } {
+            exercise(q)?
+            picture(q)?
+        }
+        let simulated = provide { bloodmq.sim.Memory, Notebook, Scripted } {
+            exercise(q)?
+            picture(q)?
+        }
+        assert real.contains("failedReason=z") && real.contains("waiting-children parent") && real.contains("prioritized p2 p9")
+        assert real == simulated
+    }
+}
+
+// Real threads are the point here, so this does not run in virtual time.
+test "RUN-02 a worker runs 64 jobs at once, the most it can (redis)" {
+    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+        let q = fresh_queue()?
+        for i in 0..96 { let _ = q.add(job("j$i", ["sleep:700 ok:1"]))? }
+        let config = quick()
+        config.concurrency = 64
+        work_until(q, config, 96)?
+        assert most_at_once() == 64
+        assert Journal.runs().len() == 96
+    }
+}

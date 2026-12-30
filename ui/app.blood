@@ -1,0 +1,102 @@
+namespace bloodmq.ui
+
+/// The dashboard as a program of its own: `http.serve` runs it. To put it inside another `http.App`,
+/// call `add_routes` and `respond` there.
+pub layer Dashboard(config: Config): http.App needs { Gate, bloodmq.Store, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { add_routes(mut b, config, 0)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        respond(req, config, 0)
+    }
+}
+
+/// How many route ids `add_routes` uses.
+pub const ROUTES: u32 = 9
+
+/// Adds the dashboard's routes under `config.base`, with ids from `first_id` to `first_id + ROUTES - 1`.
+pub fn add_routes(mut b: http.RouterBuilder, config: Config, first_id: u32) fails { http.RouteConflict } {
+    let base = config.base
+    b.add(.Get, if base.len() == 0 { "/" } else { base }, first_id)?
+    b.add(.Get, "$base/app.js", first_id + 1)?
+    b.add(.Get, "$base/app.css", first_id + 2)?
+    b.add(.Get, "$base/api/queues", first_id + 3)?
+    b.add(.Get, "$base/api/jobs", first_id + 4)?
+    b.add(.Get, "$base/api/job", first_id + 5)?
+    b.add(.Get, "$base/api/flow", first_id + 6)?
+    b.add(.Get, "$base/api/schedules", first_id + 7)?
+    b.add(.Post, "$base/api/act", first_id + 8)?
+}
+
+priv const CONTENT_POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src data:; base-uri 'self'; form-action 'none'; frame-ancestors 'none'"
+
+priv fn guarded(move r: http.Response) -> http.Response {
+    (move r).with_header("Content-Security-Policy", CONTENT_POLICY)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn json_answer(status: u16, v: std.json.Value) -> http.Response { http.Response.text(status, v.encode()).with_content_type("application/json; charset=utf-8") }
+
+priv fn refused_answer(r: Refused) -> http.Response {
+    let o = std.json.object()
+    o.push("error", text_value(r.message))
+    json_answer(r.status, o.finish())
+}
+
+/// Whether the browser says that the request comes from a page of this site. A program that is not a
+/// browser sends neither header, and is refused too: it has the queue's own functions.
+priv fn same_origin(req: http.Request) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(site) { return site == "same-origin" }
+    let .Some(origin) = req.header("Origin") else { return false }
+    let host = req.header("Host") ?? ""
+    host.len() > 0 && (origin == "http://$host" || origin == "https://$host")
+}
+
+/// Answers a request for one of the routes that `add_routes` added with the same `first_id`.
+pub fn respond(req: http.Request, config: Config, first_id: u32) -> http.Response needs { Gate, bloodmq.Store, std.sys.Clock } {
+    let access = Gate.access(req)
+    if access == Access.None { return guarded(refused_answer(refuse(403, "You have no access to this dashboard."))) }
+    let route = req.route_id() - first_id
+    guarded(match route {
+        0 => http.Response.text(200, index_html().replace("%BASE%", html.escape_attr(config.base))).with_content_type("text/html; charset=utf-8")
+        1 => http.Response.text(200, app_js()).with_content_type("text/javascript; charset=utf-8")
+        2 => http.Response.text(200, app_css()).with_content_type("text/css; charset=utf-8")
+        _ => {
+            let answer = try { api(req, config, access, route)? } catch {
+                Refused { status, message } => return guarded(refused_answer(refuse(status, message)))
+                e => return guarded(refused_answer(refusal_of(e)))
+            }
+            json_answer(200, answer)
+        }
+    })
+}
+
+priv fn api(req: http.Request, config: Config, access: Access, route: u32) -> std.json.Value needs { bloodmq.Store, std.sys.Clock } fails { Refused, bloodmq.Error } {
+    if route == 8 {
+        if access != Access.Write { fail refuse(403, "You can look, but not change anything.") }
+        if !same_origin(req) { fail refuse(403, "Actions must come from the dashboard itself.") }
+        return act_answer(config, req.body_bytes())?
+    }
+    if route == 3 { return queues_answer(config, access)? }
+    let pairs = try { http.parse_query_pairs(std.text.from_utf8_slice(req.query()) ?? "")? } catch { _ => fail refuse(400, "The address is not valid.") }
+    let q = shown_queue(config, field_of(pairs, "queue"))?
+    let hidden = plain_names(config.redact)
+    match route {
+        4 => {
+            let .Some(state) = bloodmq.JobState.parse(field_of(pairs, "state")) else { fail refuse(400, "There is no such state.") }
+            let text = field_of(pairs, "text")
+            if text.len() > 0 { search_answer(q, state, text, hidden)? } else { page_answer(q, state, number_of(pairs, "offset", 0), number_of(pairs, "limit", 50), hidden)? }
+        }
+        5 => job_answer(q, field_of(pairs, "id"), hidden)?
+        6 => flow_answer(config, q, field_of(pairs, "id"))?
+        _ => schedules_answer(q, hidden)?
+    }
+}
+
+priv fn field_of(pairs: Vec<(str, str)>, name: str) -> str {
+    for p in pairs { if p.0 == name { return p.1.clone() } }
+    ""
+}
+
+priv fn number_of(pairs: Vec<(str, str)>, name: str, otherwise: u64) -> u64 { std.num.parse_u64(field_of(pairs, name)) ?? otherwise }

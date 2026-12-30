@@ -1,0 +1,127 @@
+namespace bloodmq.tests
+
+priv fn named(id: str, options: bloodmq.JobOptions) -> bloodmq.NewJob {
+    let j = job(id, ["ok:1"]).with(options)
+    j.options.id = id.clone()
+    j
+}
+
+/// QUE-02 jobs are listed by state in pages, and read by id
+pub fn lists(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    for id in ["a", "b", "c", "d"] { let _ = q.add(named(id, bloodmq.JobOptions {}))? }
+    let later: Vec<(str, u64)> = [("x", 90_000), ("y", 30_000), ("z", 60_000)]
+    for (id, delay_ms) in later { let _ = q.add(named(id, bloodmq.JobOptions { delay_ms }))? }
+    assert q.ids(.Waiting, 0, 3)? == ["a", "b", "c"]
+    assert q.ids(.Waiting, 3, 3)? == ["d"]
+    assert q.ids(.Waiting, 9, 3)?.len() == 0
+    assert q.ids(.Delayed, 0, 9)? == ["y", "z", "x"]
+    assert q.list(.Delayed, 1, 1)?.map({ j => j.name.clone() }) == ["z"]
+    assert must_get(q, "x")?.delay_ms == 90_000
+    assert q.get("nobody")? is .None
+    // Other keys of the queue are not jobs.
+    assert q.get("meta")? is .None
+    assert q.get("wait")? is .None
+}
+
+/// QUE-03 pausing stops new starts and leaves running jobs alone
+pub fn pauses(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(named("one", bloodmq.JobOptions {}))?
+    let _ = q.add(job("two", ["sleep:200 ok:1"]))?
+    let _ = q.add(job("three", ["ok:1"]))?
+    assert !q.is_paused()?
+    let stop = std.tasks.CancelSource.new()
+    let (ended, seen) = scope {
+        let worker = fork { q.work(quick(), stop)? }
+        nap(100)
+        let seen = try {
+            q.pause()?
+            nap(500)
+            let paused = (q.is_paused()?, q.counts()?)
+            q.resume()?
+            wait_finished(q, 3)?
+            paused
+        }
+        stop.cancel()
+        (std.tasks.Task.join(move worker), seen)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    assert seen? == (true, bloodmq.Counts { waiting: 1, completed: 2 })
+    assert !q.is_paused()?
+}
+
+/// QUE-04 one job can be retried, promoted or removed
+pub fn one_job(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let bad = q.add(job("bad", ["fail:no", "ok:1"]))?.id()
+    let later = q.add(named("later", bloodmq.JobOptions { delay_ms: 60_000 }))?.id()
+    let gone = q.add(named("gone", bloodmq.JobOptions { delay_ms: 60_000 }))?.id()
+    work_until(q, quick(), 1)?
+    assert (try q.promote(bad)) == .Err(bloodmq.Error.WrongState)
+    assert (try q.retry(later)) == .Err(bloodmq.Error.WrongState)
+    assert (try q.retry("nobody")) == .Err(bloodmq.Error.JobNotFound)
+    assert (try q.remove("nobody")) == .Err(bloodmq.Error.JobNotFound)
+    q.retry(bad)?
+    q.promote(later)?
+    q.remove(gone)?
+    assert q.counts()? == bloodmq.Counts { waiting: 2 }
+    work_until(q, quick(), 2)?
+    assert q.state(bad)? == .Some(bloodmq.JobState.Completed)
+    assert must_get(q, bad)?.failed_reason is .None
+}
+
+/// QUE-04 a running job cannot be removed
+pub fn locked_job(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    let id = q.add(job("busy", ["sleep:300 ok:1"]))?.id()
+    let stop = std.tasks.CancelSource.new()
+    let (ended, removed, wiped) = scope {
+        let worker = fork { q.work(quick(), stop)? }
+        nap(100)
+        let removed = try q.remove(id)
+        let wiped = try q.obliterate(false)
+        stop.cancel()
+        (std.tasks.Task.join(move worker), removed, wiped)
+    }
+    std.tasks.CancelSource.close(move stop)
+    ended?
+    assert removed == .Err(bloodmq.Error.LockLost)
+    assert wiped == .Err(bloodmq.Error.WrongState)
+    assert q.state(id)? == .Some(bloodmq.JobState.Completed)
+}
+
+/// QUE-05 all failed jobs can be retried, all delayed ones promoted, and old ones cleaned
+pub fn many_jobs(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } fails { bloodmq.Error } {
+    for i in 0..5 { let _ = q.add(job("bad", ["fail:no", "ok:1"]))? }
+    work_until(q, quick(), 5)?
+    for i in 0..3 { let _ = q.add(job("later", ["ok:1"]).with(bloodmq.JobOptions { delay_ms: 60_000 }))? }
+    nap(5)
+    q.retry_all()?
+    q.promote_all()?
+    assert q.counts()? == bloodmq.Counts { waiting: 8 }
+    work_until(q, quick(), 8)?
+    assert q.counts()? == bloodmq.Counts { completed: 8 }
+    assert q.clean(.Completed, 60_000, 0)?.len() == 0
+    assert q.clean(.Completed, 0, 2)?.len() == 2
+    nap(5)
+    assert q.clean(.Completed, 0, 0)?.len() == 6
+    assert is_invalid(try q.clean(.Waiting, 0, 0))
+}
+
+/// QUE-06 obliterate deletes everything in the queue
+pub fn obliterates(q: bloodmq.Queue) needs { bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let _ = q.add(named("a", bloodmq.JobOptions {}))?
+    let _ = q.add(named("b", bloodmq.JobOptions { delay_ms: 60_000 }))?
+    let _ = q.add(named("c", bloodmq.JobOptions { priority: 3 }))?
+    let _ = q.upsert_schedule(bloodmq.Schedule { id: "s", cadence: .Every(60_000), job: job("tick", ["ok:1"]) })?
+    q.obliterate(false)?
+    let found = try bloodmq.Store.call(.Command([.Text("SCAN"), .Text("0"), .Text("MATCH"), .Text(q.key("*")), .Text("COUNT"), .Text("100000")]))
+    assert found == .Ok(bloodmq.Reply.List([.Bulk([48]), .List([])]))
+}
+
+/// QUE-01 queues are found by their prefix
+pub fn finds_queues(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.test.Asserts } fails { bloodmq.Error } {
+    let one = bloodmq.Queue.with_prefix(q.name(), "one")?
+    let two = bloodmq.Queue.with_prefix(q.name(), "two")?
+    let _ = one.add(named("a", bloodmq.JobOptions {}))?
+    let _ = two.add(named("a", bloodmq.JobOptions {}))?
+    assert bloodmq.queue_names(q.name())? == ["one", "two"]
+}

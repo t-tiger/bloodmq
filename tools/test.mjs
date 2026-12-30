@@ -1,0 +1,107 @@
+// Runs every check: generated files, types, and all tests in parallel shards.
+// Usage: node tools/test.mjs [TEXT...]   where TEXT selects tests whose name contains it.
+//
+// It starts a private Redis server on port 26379, and PostgreSQL in Docker on port 26432. The fault
+// tests start their own servers, from 26381 on, and the browser checks theirs, from 26390 on.
+import { execFile, spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const EXAMPLES = ['quickstart', 'embedded', 'demo', 'dashboard'];
+// Every run is a real one: Blood would otherwise repeat the verdict of an unchanged test.
+process.env.BLOOD_NO_VERDICT_CACHE = '1';
+const run = (cmd, args) => new Promise(done => {
+  const started = Date.now();
+  execFile(cmd, args, { cwd: root, maxBuffer: 1 << 28 }, (error, stdout, stderr) =>
+    done({ ok: !error, out: stdout + stderr, seconds: (Date.now() - started) / 1000 }));
+});
+const listening = port => new Promise(done => {
+  const socket = connect(port, '127.0.0.1');
+  socket.on('connect', () => { socket.destroy(); done(true); });
+  socket.on('error', () => done(false));
+});
+
+const dir = mkdtempSync(join(tmpdir(), 'bloodmq-'));
+const servers = [];
+async function serve(port) {
+  if (await listening(port)) {
+    console.log(`using the Redis server that already listens on ${port}`);
+    return;
+  }
+  servers.push(spawn('redis-server', ['--port', String(port), '--bind', '127.0.0.1', '--save', '', '--appendonly', 'no', '--dir', dir], { stdio: 'ignore' }));
+  for (let i = 0; i < 100 && !(await listening(port)); i++) await new Promise(r => setTimeout(r, 50));
+}
+
+// Returns whether a PostgreSQL server is there. Without Docker its tests are left out, and that is said.
+let container;
+async function postgres() {
+  if (await listening(26432)) { console.log('using the PostgreSQL server that already listens on 26432'); return true; }
+  const r = await run('docker', ['run', '--rm', '-d', '-p', '127.0.0.1:26432:5432', '-e', 'POSTGRES_HOST_AUTH_METHOD=trust', 'postgres:17-alpine']);
+  if (!r.ok) return false;
+  container = r.out.trim().split('\n').pop();
+  // The image starts the server twice. Only the second one listens on TCP.
+  for (let i = 0; i < 150; i++) {
+    if ((await run('docker', ['exec', container, 'pg_isready', '-h', '127.0.0.1'])).ok) return true;
+    await new Promise(done => setTimeout(done, 200));
+  }
+  return false;
+}
+
+const wanted = process.argv.slice(2);
+let failed = false;
+const report = (name, r, always) => {
+  if (!r.ok) failed = true;
+  if (!r.ok || always) console.log(`${r.ok ? 'ok  ' : 'FAIL'} ${name} (${r.seconds.toFixed(1)} s)`);
+  if (!r.ok) console.log(r.out.split('\n').filter(l => !/^\s*(local|arg)\d+ = |rerun/.test(l)).join('\n'));
+};
+
+try {
+  await serve(26379);
+  const checks = [['generated scripts', 'gen-scripts.mjs'], ['generated tests', 'gen-conformance.mjs'], ['generated assets', 'gen-assets.mjs'], ['requirements', 'trace.mjs'], ['diagrams', 'gen-images.mjs'], ['docs', 'check-docs.mjs']];
+  const results = await Promise.all([run('blood', ['check']), ...checks.map(([, file]) => run('node', [join('tools', file), '--check']))]);
+  report('types', results[0], true);
+  checks.forEach(([name], i) => report(name, results[i + 1], true));
+  if (!results[0].ok) process.exitCode = 1;
+  else {
+    // `blood check` also reads test files, so only a build shows that a program works without them.
+    const builds = EXAMPLES.map(e => run('blood', ['build', `bloodmq.${e}.main`, '-o', join(dir, e)]).then(r => report(`build ${e}`, r, true)));
+    const list = await run('blood', ['test', '--list', ...wanted.flatMap(t => ['-k', t])]);
+    let names = [...list.out.matchAll(/^bloodmq\.(?:tests|quickstart|embedded|guide)\.(.*) \(depth/gm)].map(m => m[1]);
+    if (names.some(n => n.endsWith('(postgres)')) && !(await postgres())) {
+      names = names.filter(n => !n.endsWith('(postgres)'));
+      console.log('SKIP the PostgreSQL tests, because Docker did not start one');
+    }
+    const faults = names.filter(n => n.endsWith('(faults)'));
+    const sims = names.filter(n => n.endsWith('(sim)'));
+    const others = names.filter(n => !faults.includes(n) && !sims.includes(n));
+    const split = (items, n) => Array.from({ length: n }, (_, i) => items.filter((_, j) => j % n === i));
+    const shards = [...split(sims, 6).map((s, i) => [`sim ${i + 1}`, s]), ...split(others, 3).map((s, i) => [`redis ${i + 1}`, s]), ['faults', faults]].filter(([, s]) => s.length);
+    let passed = 0;
+    const browser = run('node', [join('tools', 'ui-test.mjs'), ...wanted]);
+    await Promise.all(shards.map(async ([name, tests]) => {
+      const r = await run('blood', ['test', '--db', join('.cache', name.replace(' ', '-')), ...tests.flatMap(t => ['-k', t])]);
+      const n = Number(/passed=(\d+)/.exec(r.out)?.[1] ?? 0);
+      passed += n;
+      if (n < tests.length) r.ok = false;
+      report(`${name}: ${n} of ${tests.length} passed`, r, true);
+    }));
+    await Promise.all(builds);
+    const ui = await browser;
+    const none = / 0 of 0 /.test(` ${ui.out}`);
+    if (none) ui.ok = true;
+    report(`browser: ${ui.out.trim().split('\n').pop()}`, ui, true);
+    // It compiles three projects from nothing. Next to the tests above it would make them late.
+    if (!wanted.length) report('installed in other projects', await run('node', [join('tools', 'install-test.mjs')]), true);
+    console.log(`${passed} of ${names.length} tests passed`);
+    if (names.length === 0 && none) failed = true;
+  }
+} finally {
+  for (const s of servers) s.kill();
+  if (container) await run('docker', ['stop', '-t', '1', container]);
+  rmSync(dir, { recursive: true, force: true });
+}
+if (failed) process.exitCode = 1;

@@ -1,0 +1,174 @@
+/// `bloodmq.Store` in memory, for tests. It runs the same scripts as Redis does.
+namespace bloodmq.sim
+
+
+priv struct Mem {
+    db: std.sync.Shared<std.sync.Mutex<Db>>
+    /// Held for a whole call, so that calls are atomic. It keeps the scripts that were compiled.
+    gate: std.sync.Shared<std.sync.Mutex<Map<str, lua.Chunk>>>
+    waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>
+    tickets: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv linear struct Waiting {
+    key: str
+    ticket: u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv fn mem_new() -> Mem {
+    Mem {
+        db: std.sync.Shared.new_mutex(db_new())
+        gate: std.sync.Shared.new_mutex(Map.new<str, lua.Chunk>())
+        waiters: std.sync.Shared.new_mutex(Vec.new_linear<Waiting>())
+        tickets: std.sync.Shared.new_atomic<u64>(0)
+    }
+}
+
+priv fn drop_waiting(move w: Waiting) {
+    let Waiting { flag, .. } = move w
+    std.sync.Shared.release_with(move flag, { move f => std.sync.WaitFlag.close(move f) })
+}
+
+priv fn mem_close(move m: Mem) {
+    let Mem { db, gate, waiters, tickets } = move m
+    std.sync.Shared.release_atomic(move tickets)
+    std.sync.Shared.release_mutex(move db)
+    std.sync.Shared.release_mutex(move gate)
+    std.sync.Shared.release_mutex_with(move waiters, { move v => for w in move v { drop_waiting(move w) } })
+}
+
+/// Queues live in this layer, and are gone when it ends.
+pub layer Memory: bloodmq.Store needs { std.sys.Clock } {
+    let m: Mem = mem_new()
+    defer mem_close(move m)
+
+    fn call(call: bloodmq.Call) -> bloodmq.Reply fails { bloodmq.StoreError } {
+        let r = std.sync.Shared.with_mutex(m.gate, { mut chunks => try run_call(m, mut chunks, call) })
+        wake(m)
+        r?
+    }
+    fn batch(calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> fails { bloodmq.StoreError } {
+        let out = std.sync.Shared.with_mutex(m.gate, { mut chunks =>
+            let out: Vec<Result<bloodmq.Reply, bloodmq.StoreError>> = []
+            for c in calls { out.push(try run_call(m, mut chunks, c)) }
+            out
+        })
+        wake(m)
+        out
+    }
+    fn wait_marker(key: str, timeout_ms: u64) -> Option<bloodmq.Marker> fails { bloodmq.StoreError } {
+        wait_marker_in(m, key, timeout_ms)?
+    }
+}
+
+priv fn lua_failed(script: str, e: lua.Error) -> bloodmq.StoreError { .Server("$script: ${e.message}") }
+
+priv fn run_call(m: Mem, mut chunks: Map<str, lua.Chunk>, call: bloodmq.Call) -> bloodmq.Reply needs { std.sys.Clock } fails { bloodmq.StoreError } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    std.sync.Shared.with_mutex(m.db, { mut d => d.now_ms = now.to_u64() })
+    match call {
+        .Command(args) => {
+            let words: Vec<str> = []
+            for a in args { words.push(arg_text(a)) }
+            run_words(m, words)?
+        }
+        .Run { script, keys, args } => {
+            if !chunks.contains(script.sha) {
+                chunks.insert(script.sha.clone(), try { lua.compile(std.bytes.of_str("$PRELUDE\n${script.source}"))? } catch { e => fail lua_failed(script.name, e) })
+            }
+            let .Some(chunk) = chunks.get_view(script.sha) else { fail .Protocol("lost a compiled script") }
+            let result = try {
+                let vm = lua.Vm.new()?
+                for f in HOST_FUNCTIONS { vm.register_fn(f)? }
+                vm.set_global("KEYS", list_value(keys.map({ k => lua.Value.from_str(k) })))?
+                vm.set_global("ARGV", list_value(args.map({ a => arg_value(a) })))?
+                provide { ScriptHost(m.db) } {
+                    vm.run_with_host(chunk)?
+                }
+            } catch { e => fail lua_failed(script.name, e) }
+            from_lua(result)?
+        }
+    }
+}
+
+priv fn run_words(m: Mem, words: Vec<str>) -> bloodmq.Reply fails { bloodmq.StoreError } {
+    match std.sync.Shared.with_mutex(m.db, { mut d => try db_run(mut d, words) }) {
+        .Ok(r) => r
+        .Err(.Failed(message)) => fail .Server(message)
+    }
+}
+
+priv fn arg_text(a: bloodmq.Arg) -> str {
+    match a {
+        .Text(s) => s.clone()
+        .Bytes(b) => std.text.from_utf8_slice(b) ?? ""
+        .Int(n) => "$n"
+    }
+}
+
+priv fn arg_value(a: bloodmq.Arg) -> lua.Value {
+    match a {
+        .Bytes(b) => .Str(b.clone())
+        _ => lua.Value.from_str(arg_text(a))
+    }
+}
+
+priv fn list_value(items: Vec<lua.Value>) -> lua.Value {
+    let out: Vec<lua.Entry> = []
+    for i in 0..items.len() { out.push(lua.Entry { key: .Num((i + 1).to_f64()), value: items[i].clone() }) }
+    .Table(move out)
+}
+
+/// Wakes every task whose marker is there.
+priv fn wake(m: Mem) {
+    std.sync.Shared.with_mutex(m.waiters, { mut v =>
+        for i in 0..v.len() {
+            let key = v[i].key.clone()
+            let ready = std.sync.Shared.with_mutex(m.db, { mut d => d.entries.contains(key) })
+            if ready { std.sync.Shared.with(v[i].flag, { f => f.notify_all() }) }
+        }
+    })
+}
+
+priv fn take_marker(m: Mem, key: str) -> Option<bloodmq.Marker> fails { bloodmq.StoreError } {
+    match run_words(m, ["ZPOPMIN", key.clone()])? {
+        .List(parts) if parts.len() == 2 => {
+            let score: Option<f64> = try std.num.parse_f64(parts[1].as_text() ?? "0")
+            .Some(bloodmq.Marker { score: score ?? 0.0 })
+        }
+        _ => .None
+    }
+}
+
+priv fn wait_marker_in(m: Mem, key: str, timeout_ms: u64) -> Option<bloodmq.Marker> needs { std.sys.Clock } fails { bloodmq.StoreError } {
+    let until = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while true {
+        let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let ticket = std.sync.Shared.with(m.tickets, { t => t.fetch_add(1, .Relaxed) })
+        let slot = Waiting { key: key.clone(), ticket, flag: flag.share() }
+        std.sync.Shared.with_mutex(m.waiters, { mut v => v.push_linear(move slot) })
+        // The flag is up before this look, so a marker that arrives now cannot be missed.
+        let got = std.sync.Shared.with_mutex(m.gate, { mut _chunks => try take_marker(m, key) })
+        let now = std.sys.Clock.now()
+        let done = !(got is .Ok(.None)) || now >= until || std.tasks.scope_cancelled()
+        let woken = if done { false } else { std.sync.Shared.with(flag, { f => f.wait_cancel(.Some(until - now)) }) }
+        leave(m, ticket)
+        std.sync.Shared.release_with(move flag, { move f => std.sync.WaitFlag.close(move f) })
+        if done || !woken { return got? }
+    }
+    .None
+}
+
+/// Takes the waiter off the list.
+priv fn leave(m: Mem, ticket: u64) {
+    std.sync.Shared.with_mutex(m.waiters, { mut v =>
+        for i in 0..v.len() {
+            if v[i].ticket == ticket {
+                let one: Option<Waiting> = try v.remove(i)
+                if move one is .Some(w) { drop_waiting(move w) }
+                return
+            }
+        }
+    })
+}

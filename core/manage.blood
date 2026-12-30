@@ -1,0 +1,297 @@
+/// Reading and operating a queue.
+namespace bloodmq
+
+@derive(Copy, Eq, Show)
+pub enum JobState { Waiting, Prioritized, Active, Delayed, WaitingChildren, Completed, Failed }
+
+/// Every state, in the order in which a job usually passes through them.
+pub fn JobState.all() -> Vec<JobState> { [.Waiting, .Prioritized, .Active, .Delayed, .WaitingChildren, .Completed, .Failed] }
+
+/// The name that the peer and the dashboard use.
+pub fn JobState.name(s: JobState) -> str {
+    match s {
+        .Waiting => "waiting"
+        .Prioritized => "prioritized"
+        .Active => "active"
+        .Delayed => "delayed"
+        .WaitingChildren => "waiting-children"
+        .Completed => "completed"
+        .Failed => "failed"
+    }
+}
+
+pub fn JobState.parse(name: str) -> Option<JobState> {
+    for s in JobState.all() { if s.name() == name { return .Some(s) } }
+    .None
+}
+
+priv fn state_key(s: JobState) -> str {
+    match s {
+        .Waiting => "wait"
+        _ => s.name()
+    }
+}
+
+/// How many jobs are in each state.
+@derive(Copy, Eq, Show)
+pub struct Counts {
+    waiting: u64 = 0
+    prioritized: u64 = 0
+    active: u64 = 0
+    delayed: u64 = 0
+    waiting_children: u64 = 0
+    completed: u64 = 0
+    failed: u64 = 0
+}
+
+pub fn Counts.of(c: Counts, s: JobState) -> u64 {
+    match s {
+        .Waiting => c.waiting
+        .Prioritized => c.prioritized
+        .Active => c.active
+        .Delayed => c.delayed
+        .WaitingChildren => c.waiting_children
+        .Completed => c.completed
+        .Failed => c.failed
+    }
+}
+
+priv fn command(words: [str]) -> Call {
+    let args: Vec<Arg> = []
+    for w in words { args.push(.Text(w.clone())) }
+    .Command(move args)
+}
+
+priv fn call_all(calls: Vec<Call>) -> Vec<Reply> needs { Store } fails { Error } {
+    let replies = try { Store.batch(calls, false)? } catch { e => fail .Store(e) }
+    let out: Vec<Reply> = []
+    for r in replies {
+        match r {
+            .Ok(v) => out.push(v.clone())
+            .Err(e) => fail .Store(e.clone())
+        }
+    }
+    out
+}
+
+priv fn count_at(items: Vec<Reply>, i: u64) -> u64 {
+    if i >= items.len() { return 0 }
+    let n = items[i].as_int() ?? 0
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+pub fn Queue.counts(q: Queue) -> Counts needs { Store } fails { Error } {
+    let args: Vec<Arg> = []
+    // "paused" holds jobs only in queues that a version 5 peer paused.
+    for part in ["wait", "paused", "prioritized", "active", "delayed", "waiting-children", "completed", "failed"] { args.push(.Text(part.clone())) }
+    let r = call_store(.Run { script: Script.get_counts(), keys: [q.key("")], args })?
+    let .List(n) = r else { fail .Store(.Protocol("unexpected reply to counts")) }
+    Counts {
+        waiting: count_at(n, 0) + count_at(n, 1)
+        prioritized: count_at(n, 2)
+        active: count_at(n, 3)
+        delayed: count_at(n, 4)
+        waiting_children: count_at(n, 5)
+        completed: count_at(n, 6)
+        failed: count_at(n, 7)
+    }
+}
+
+pub fn Queue.get(q: Queue, id: str) -> Option<Job> needs { Store } fails { Error } {
+    // A scheduler makes ids that contain ":", but the other keys that contain it are not jobs.
+    if id.len() == 0 || is_reserved(id) || (id.contains(":") && !id.starts_with("repeat:")) { return .None }
+    let found = q.get_all([id.clone()])?
+    found.pop() ?? .None
+}
+
+/// The jobs with these ids, in order, and `.None` for each that does not exist.
+pub fn Queue.get_all(q: Queue, ids: Vec<str>) -> Vec<Option<Job>> needs { Store } fails { Error } {
+    let calls: Vec<Call> = []
+    for id in ids { calls.push(command(["HGETALL", q.key(id)])) }
+    let replies = call_all(calls)?
+    let out: Vec<Option<Job>> = []
+    for i in 0..ids.len() {
+        match replies[i] {
+            .List(fields) if fields.len() > 0 => out.push(.Some(job_of_fields(ids[i], fields)))
+            _ => out.push(.None)
+        }
+    }
+    out
+}
+
+/// The state of a job, or `.None` when the queue does not hold it.
+pub fn Queue.state(q: Queue, id: str) -> Option<JobState> needs { Store } fails { Error } {
+    let keys = keys_of(q, ["completed", "failed", "delayed", "active", "wait", "paused", "waiting-children", "prioritized"])
+    let r = call_store(.Run { script: Script.get_state_v2(), keys, args: [.Text(id.clone())] })?
+    JobState.parse(r.as_text() ?? "")
+}
+
+/// Ids in one state, from `offset`. Waiting jobs come in the order in which they will run, delayed
+/// jobs with the soonest first, and finished jobs with the newest first.
+pub fn Queue.ids(q: Queue, state: JobState, offset: u64, limit: u64) -> Vec<str> needs { Store } fails { Error } {
+    if limit == 0 { return [] }
+    let key = q.key(state_key(state))
+    let last = offset + limit - 1
+    let (call, reverse) = match state {
+        // Workers take from the right end of these lists.
+        .Waiting | .Active => (command(["LRANGE", key, "-${last + 1}", "-${offset + 1}"]), true)
+        .Prioritized | .Delayed => (command(["ZRANGE", key, "$offset", "$last"]), false)
+        _ => (command(["ZREVRANGE", key, "$offset", "$last"]), false)
+    }
+    let .List(items) = call_store(call)? else { fail .Store(.Protocol("unexpected reply to a listing")) }
+    let out: Vec<str> = []
+    for i in items { out.push(i.as_text() ?? "") }
+    if reverse { out.reverse() }
+    out
+}
+
+/// Jobs in one state. See `Queue.ids` for the order.
+pub fn Queue.list(q: Queue, state: JobState, offset: u64, limit: u64) -> Vec<Job> needs { Store } fails { Error } {
+    let out: Vec<Job> = []
+    for job in q.get_all(q.ids(state, offset, limit)?)? {
+        // A job can be removed between the two reads.
+        if job is .Some(j) { out.push(j.clone()) }
+    }
+    out
+}
+
+/// When each of these jobs is due, or `.None` for one that is not delayed. The job itself does not say:
+/// a retry counts its delay from the end of the failed attempt.
+pub fn Queue.due_times(q: Queue, ids: Vec<str>) -> Vec<Option<u64>> needs { Store } fails { Error } {
+    let calls: Vec<Call> = []
+    for id in ids { calls.push(command(["ZSCORE", q.key("delayed"), id.clone()])) }
+    let out: Vec<Option<u64>> = []
+    for r in call_all(calls)? {
+        // The low 12 bits of the score keep the order of jobs that are due in the same millisecond.
+        let score: Option<f64> = match r.as_text() {
+            .Some(t) => try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+            .None => .None
+        }
+        out.push(score.map({ move s => s.to_u64() / 4096 }))
+    }
+    out
+}
+
+/// Stops every worker from starting jobs. Running jobs go on.
+pub fn Queue.pause(q: Queue) needs { Store } fails { Error } {
+    let keys = keys_of(q, ["wait", "paused", "meta", "prioritized", "events", "delayed", "marker"])
+    let _ = call_status(.Run { script: Script.pause(), keys, args: [.Text("paused"), .Text("1")] })?
+}
+
+pub fn Queue.resume(q: Queue) needs { Store } fails { Error } {
+    let keys = keys_of(q, ["paused", "wait", "meta", "prioritized", "events", "delayed", "marker"])
+    let first = true
+    while true {
+        // The script moves a bounded number of jobs that a version 5 peer paused, and says how many are left.
+        let left = call_status(.Run { script: Script.pause(), keys: keys.clone(), args: [.Text("resumed"), .Text(if first { "1" } else { "0" })] })?
+        first = false
+        if left == 0 { break }
+    }
+}
+
+pub fn Queue.is_paused(q: Queue) -> bool needs { Store } fails { Error } {
+    call_store(command(["HEXISTS", q.key("meta"), "paused"]))?.as_int() == .Some(1)
+}
+
+/// Caps how many jobs run at once over all workers. `.None` removes the cap.
+pub fn Queue.set_global_concurrency(q: Queue, limit: Option<u64>) needs { Store } fails { Error } {
+    match limit {
+        .Some(0) => fail .Invalid("global concurrency must be at least 1: use pause to stop a queue")
+        .Some(n) => { let _ = call_store(command(["HSET", q.key("meta"), "concurrency", "$n"]))? }
+        .None => { let _ = call_store(command(["HDEL", q.key("meta"), "concurrency"]))? }
+    }
+}
+
+/// Runs a failed job again, once, whatever its number of attempts.
+pub fn Queue.retry(q: Queue, id: str) needs { Store } fails { Error } {
+    let parts = keys_of(q, ["events", "failed", "wait", "meta", "active", "marker", "prioritized", "pc"])
+    let keys: Vec<str> = [q.key(id)]
+    for p in parts { keys.push(p.clone()) }
+    let args: Vec<Arg> = [.Text(id.clone()), .Text("LPUSH"), .Text("failedReason"), .Text("failed"), .Text("0"), .Text("0")]
+    let _ = call_status(.Run { script: Script.reprocess_job(), keys, args })?
+}
+
+/// Makes a delayed job run now.
+pub fn Queue.promote(q: Queue, id: str) needs { Store } fails { Error } {
+    let keys = keys_of(q, ["delayed", "wait", "paused", "meta", "prioritized", "active", "pc", "events", "marker"])
+    let _ = call_status(.Run { script: Script.promote(), keys, args: [.Text(q.key("")), .Text(id.clone())] })?
+}
+
+/// Deletes a job and, in a flow, its children. A job that is running cannot be removed.
+pub fn Queue.remove(q: Queue, id: str) needs { Store } fails { Error } {
+    // The script answers alike for a job that it removed and for one that it did not find.
+    if is_reserved(id) || call_store(command(["EXISTS", q.key(id)]))?.as_int() != .Some(1) { fail .JobNotFound }
+    let args: Vec<Arg> = [.Text(id.clone()), .Text("1"), .Text(q.key(""))]
+    if call_status(.Run { script: Script.remove_job(), keys: [q.key(id), q.key("repeat")], args })? == 0 { fail .LockLost }
+}
+
+priv fn move_all(q: Queue, state: str, until_ms: u64) needs { Store } fails { Error } {
+    let keys = keys_of(q, ["", "events", state.clone(), "wait", "paused", "meta", "active", "marker"])
+    let args: Vec<Arg> = [.Int(1000), .Int(until_ms.to_i64()), .Text(state.clone())]
+    while call_status(.Run { script: Script.move_jobs_to_wait(), keys: keys.clone(), args: args.clone() })? == 1 {}
+}
+
+/// Runs every job that has failed so far again, once.
+pub fn Queue.retry_all(q: Queue) needs { Store, std.sys.Clock } fails { Error } { move_all(q, "failed", now_ms())? }
+
+/// Makes every delayed job run now.
+pub fn Queue.promote_all(q: Queue) needs { Store } fails { Error } { move_all(q, "delayed", 9_007_199_254_740_991)? }
+
+/// Deletes up to `limit` completed or failed jobs that finished more than `older_than_ms` ago, and
+/// returns their ids. Zero means no limit.
+pub fn Queue.clean(q: Queue, state: JobState, older_than_ms: u64, limit: u64) -> Vec<str> needs { Store, std.sys.Clock } fails { Error } {
+    if !(state is .Completed || state is .Failed) { fail .Invalid("only completed and failed jobs can be cleaned") }
+    let until = std.u64.saturating_sub(now_ms(), older_than_ms)
+    let args: Vec<Arg> = [.Text(q.key("")), .Int(until.to_i64()), .Int(limit.to_i64()), .Text(state.name())]
+    let r = call_store(.Run { script: Script.clean_jobs_in_set(), keys: [q.key(state_key(state)), q.key("events"), q.key("repeat")], args })?
+    let .List(ids) = r else { fail .Store(.Protocol("unexpected reply to clean")) }
+    ids.map({ id => id.as_text() ?? "" })
+}
+
+/// Deletes every waiting job, and with `delayed` every delayed one that no scheduler owns.
+pub fn Queue.drain(q: Queue, delayed: bool) needs { Store } fails { Error } {
+    let keys = keys_of(q, ["wait", "paused", "delayed", "prioritized", "repeat"])
+    let _ = call_store(.Run { script: Script.drain(), keys, args: [.Text(q.key("")), .Text(if delayed { "1" } else { "0" })] })?
+}
+
+/// Pauses the queue and deletes everything in it. Running jobs stop this unless `force` is set, and
+/// their workers then lose their locks.
+pub fn Queue.obliterate(q: Queue, force: bool) needs { Store } fails { Error } {
+    q.pause()?
+    let args: Vec<Arg> = [.Int(1000), .Text(if force { "force" } else { "" })]
+    while true {
+        let r = call_store(.Run { script: Script.obliterate(), keys: [q.key("meta"), q.key("")], args: args.clone() })?
+        match r.as_int() {
+            .Some(0) => break
+            .Some(-1) | .Some(-2) => fail .WrongState
+            .Some(_) => ()
+            .None => fail .Store(.Protocol("unexpected reply to obliterate"))
+        }
+    }
+}
+
+/// The names of the queues under `prefix`, sorted.
+pub fn queue_names(prefix: str) -> Vec<str> needs { Store } fails { Error } {
+    let out: std.OrderedMap<str, bool> = std.OrderedMap.new<str, bool>()
+    let names: Vec<str> = []
+    let cursor = "0"
+    while true {
+        let .List(r) = call_store(command(["SCAN", cursor, "MATCH", "$prefix:*:meta", "COUNT", "1000"]))? else { fail .Store(.Protocol("unexpected reply to scan")) }
+        if r.len() != 2 { fail .Store(.Protocol("unexpected reply to scan")) }
+        cursor = r[0].as_text() ?? "0"
+        if r[1] is .List(keys) {
+            for k in keys {
+                let key = k.as_text() ?? ""
+                let name = key[prefix.len() + 1..key.len() - 5]
+                // A job whose id is "meta" would look like a queue, and "a:meta" is not a queue name.
+                if !name.contains(":") && !out.contains(name.clone()) {
+                    out.insert(name.clone(), true)
+                    names.push(name.clone())
+                }
+            }
+        }
+        if cursor == "0" { break }
+    }
+    names.sort()
+    names
+}

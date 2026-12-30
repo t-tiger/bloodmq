@@ -1,0 +1,167 @@
+/// Jobs that wait for other jobs.
+namespace bloodmq
+
+/// What a child that failed for good means for its parent.
+@derive(Copy, Eq, Show)
+pub enum OnChildFailure {
+    /// The parent fails too.
+    FailParent
+    /// The parent runs at once, without waiting for its other children.
+    RunParentNow
+    /// The parent runs when its other children have finished.
+    Ignore
+    /// The parent waits until the child has been retried and completes.
+    Wait
+}
+
+/// A job and the jobs that must finish before it. The queues can differ.
+pub struct Flow {
+    queue: Queue
+    /// The delay of a job with children starts when they have finished.
+    job: NewJob
+    children: Vec<Child> = []
+}
+
+pub struct Child {
+    flow: Flow
+    on_failure: OnChildFailure
+}
+
+/// The jobs of an added flow, in the shape of the flow.
+@derive(Eq, Show)
+pub struct AddedFlow {
+    /// `<prefix>:<queue>`
+    queue: str
+    id: str
+    children: Vec<AddedFlow>
+}
+
+@derive(Eq, Show)
+pub enum ChildState {
+    Pending
+    /// The child's result as JSON.
+    Completed(str)
+    /// The child failed and the parent did not wait for it. This is the reason.
+    Ignored(str)
+    /// The child failed and the parent failed with it.
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct ChildJob {
+    /// `<prefix>:<queue>`
+    queue: str
+    id: str
+    state: ChildState
+}
+
+/// The peer's name for the policy, in options and in the reference to the parent.
+priv fn policy_flag(p: OnChildFailure) -> Option<str> {
+    match p {
+        .FailParent => .Some("fpof")
+        .RunParentNow => .Some("cpof")
+        .Ignore => .Some("idof")
+        .Wait => .None
+    }
+}
+
+priv fn placed_options(job: NewJob, place: Placement) -> std.json.Value {
+    let o = options_json(job.options)
+    if policy_flag(place.policy) is .Some(flag) { o.push(flag, .Bool { value: true }) }
+    if place.parent is .Some(p) {
+        let parent = std.json.object()
+        parent.push("id", json_str(p.id))
+        parent.push("queue", json_str(p.queue))
+        o.push("parent", parent.finish())
+    }
+    o.finish()
+}
+
+/// Most jobs in one flow. All of them are added in one transaction, which stops the server meanwhile.
+pub const MAX_FLOW_JOBS: u64 = 10_000
+
+priv fn plan(flow: Flow, place: Placement, now: u64, mut calls: Vec<Call>, mut releases: Vec<Call>) -> AddedFlow needs { std.sys.Random } fails { Error } {
+    if calls.len() >= MAX_FLOW_JOBS { fail .Invalid("a flow can have at most $MAX_FLOW_JOBS jobs") }
+    let q = flow.queue
+    check_job(flow.job, q.max_payload_bytes)?
+    let job = flow.job.clone()
+    if job.options.id.len() == 0 {
+        let id = try { std.Uuid.v4()? } catch { _ => fail .Invalid("no random numbers for an id") }
+        job.options.id = "$id"
+    }
+    let id = job.options.id.clone()
+    if flow.children.len() == 0 {
+        calls.push(placed_call(q, job, place, now)?)
+        return AddedFlow { queue: q.qualified(), id, children: [] }
+    }
+    // A deduplicated parent would leave its children without the parent that they name.
+    if job.options.dedup is .Some(_) { fail .Invalid("a job with children must not have a deduplication id") }
+    let args = add_args(q, job, placed_options(job, place), place, now)?
+    calls.push(.Run { script: Script.add_parent_job(), keys: keys_of(q, ["meta", "id", "delayed", "waiting-children", "completed", "events"]), args })
+    let me = ParentRef { id: id.clone(), queue: q.qualified() }
+    let children: Vec<AddedFlow> = []
+    for c in flow.children {
+        children.push(plan(c.flow, Placement { parent: .Some(me.clone()), policy: c.on_failure, defer_release: true }, now, mut calls, mut releases)?)
+    }
+    // Children that already existed and had completed do not hold the parent back.
+    let key = q.key(id)
+    releases.push(.Run {
+        script: Script.release_parent_if_no_pending_dependencies()
+        keys: [key.clone(), "$key:dependencies"]
+        args: [.Text(q.qualified()), .Text(id.clone()), .Int(now.to_i64())]
+    })
+    AddedFlow { queue: q.qualified(), id, children }
+}
+
+/// Adds every job of the flow in one transaction. Jobs without an id get a random one.
+///
+/// A job whose id exists already is not added again, and its parent then waits for the job that is
+/// there.
+pub fn add_flow(flow: Flow) -> AddedFlow needs { Store, std.sys.Clock, std.sys.Random } fails { Error } {
+    let calls: Vec<Call> = []
+    let releases: Vec<Call> = []
+    let added = plan(flow, Placement {}, now_ms(), mut calls, mut releases)?
+    for r in releases { calls.push(r.clone()) }
+    let replies = try { Store.batch(calls, true)? } catch { e => fail .Store(e) }
+    for r in replies {
+        match r {
+            .Ok(v) => if v.as_int() is .Some(code) { if code < 0 { fail error_of_code(code) } }
+            .Err(e) => fail .Store(e.clone())
+        }
+    }
+    added
+}
+
+priv fn child_of(key: str, state: ChildState) -> ChildJob {
+    let parts = key.split(":")
+    let id = parts.pop() ?? ""
+    ChildJob { queue: std.text.join(parts, ":"), id, state: state.clone() }
+}
+
+/// The direct children of a job, sorted by queue and id. A handler uses this to read what its
+/// children produced.
+pub fn Queue.children(q: Queue, id: str) -> Vec<ChildJob> needs { Store } fails { Error } {
+    let key = q.key(id)
+    let r = call_all([
+        command(["HGETALL", "$key:processed"])
+        command(["HGETALL", "$key:failed"])
+        command(["ZRANGE", "$key:unsuccessful", "0", "-1"])
+        command(["SMEMBERS", "$key:dependencies"])
+    ])?
+    let out: Vec<ChildJob> = []
+    for i in 0..2 {
+        if r[i] is .List(fields) {
+            let at: u64 = 0
+            while at + 1 < fields.len() {
+                let value = fields[at + 1].as_text() ?? ""
+                out.push(child_of(fields[at].as_text() ?? "", if i == 0 { ChildState.Completed(value) } else { ChildState.Ignored(value) }))
+                at += 2
+            }
+        }
+    }
+    for i in 2..4 {
+        if r[i] is .List(keys) { for k in keys { out.push(child_of(k.as_text() ?? "", if i == 2 { ChildState.Failed } else { ChildState.Pending })) } }
+    }
+    out.sort_by({ a, b => std.text.cmp("${a.queue}:${a.id}", "${b.queue}:${b.id}") })
+    out
+}

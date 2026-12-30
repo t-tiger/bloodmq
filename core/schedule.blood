@@ -1,0 +1,236 @@
+/// Schedulers, which add a job at each of their times.
+namespace bloodmq
+
+/// Finds time zones by IANA name.
+pub shareable service Zones default Zones.System {
+    fn find(name: str) -> time.TimeZone fails { Error }
+}
+
+/// Reads the time zones that the operating system installs.
+pub layer Zones.System: Zones needs { std.sys.Fs } {
+    fn find(name: str) -> time.TimeZone fails { Error } {
+        if name == "UTC" { return time.TimeZone.utc() }
+        try { time.load_system(name)? } catch {
+            time.TzError { kind, .. } => fail .Invalid("the time zone '$name' cannot be read: $kind")
+            _ => fail .Invalid("the time zone '$name' is unknown here")
+        }
+    }
+}
+
+/// Knows only `UTC`, and needs no files.
+pub layer Zones.UtcOnly: Zones {
+    fn find(name: str) -> time.TimeZone fails { Error } {
+        if name == "UTC" { return time.TimeZone.utc() }
+        fail .Invalid("the time zone '$name' is unknown here")
+    }
+}
+
+@derive(Eq, Show)
+pub enum Cadence {
+    /// Milliseconds between runs. The first run is at once.
+    Every(u64)
+    /// See `Cron`. `zone` is an IANA name such as `Asia/Tokyo`.
+    Cron { pattern: str, zone: str }
+}
+
+pub struct Schedule {
+    /// Names the scheduler. Upserting the same id replaces it.
+    id: str
+    cadence: Cadence
+    /// Each run is a copy of this. It must not have an id, a delay or a deduplication id.
+    job: NewJob
+    /// Most runs in all.
+    limit: Option<u64> = .None
+    start_ms: Option<u64> = .None
+    /// No run starts after this time.
+    end_ms: Option<u64> = .None
+}
+
+/// A scheduler as Redis holds it.
+@derive(Eq)
+pub struct SchedulerInfo {
+    id: str
+    /// The name of its jobs.
+    name: str
+    cadence: Cadence
+    next_ms: u64
+    /// Runs so far, with the one that is waiting.
+    runs: u64 = 0
+    limit: Option<u64> = .None
+    end_ms: Option<u64> = .None
+    /// The payload as JSON.
+    data: str = "{}"
+}
+
+priv fn check_schedule(q: Queue, s: Schedule) fails { Error } {
+    if s.id.len() == 0 { fail .Invalid("a scheduler id must not be empty") }
+    if s.id.contains(":") { fail .Invalid("a scheduler id must not contain ':'") }
+    if s.job.options.id.len() > 0 || s.job.options.delay_ms > 0 || s.job.options.dedup is .Some(_) {
+        fail .Invalid("a scheduled job must not have an id, a delay or a deduplication id")
+    }
+    if s.cadence is .Every(0) { fail .Invalid("the interval must be at least 1") }
+    if s.limit is .Some(0) { fail .Invalid("the limit must be at least 1") }
+    check_job(s.job, q.max_payload_bytes)?
+}
+
+priv fn push_opt(mut o: std.json.ObjectBuilder, key: str, n: Option<u64>) {
+    if n is .Some(x) { o.push(key, json_u64(x)) }
+}
+
+/// Creates the scheduler, or replaces the one with the same id together with its waiting run. Calling
+/// this again with the same schedule changes nothing, so a program can do it each time that it starts.
+///
+/// Returns the id of the next run, or `.None` when there is none.
+pub fn Queue.upsert_schedule(q: Queue, s: Schedule) -> Option<str> needs { Store, Zones, std.sys.Clock } fails { Error } {
+    check_schedule(q, s)?
+    let now = now_ms()
+    if s.end_ms is .Some(end) { if now > end { return .None } }
+    let repeat = std.json.object()
+    let head = std.json.object()
+    head.push("name", json_str(s.job.name))
+    let next_ms: Option<u64> = match s.cadence {
+        .Every(ms) => {
+            repeat.push("every", json_u64(ms))
+            head.push("every", json_u64(ms))
+            .Some(now)
+        }
+        .Cron { pattern, zone } => {
+            for o in ["pattern", "tz"] {
+                let value = if o == "tz" { zone.clone() } else { pattern.clone() }
+                repeat.push(o, json_str(value))
+                head.push(o, json_str(value))
+            }
+            Cron.parse(pattern)?.next_after(std.num.max(now, s.start_ms ?? 0), Zones.find(zone)?)
+        }
+    }
+    let .Some(next) = next_ms else { return .None }
+    if s.end_ms is .Some(end) { if next > end { return .None } }
+    push_opt(mut repeat, "limit", s.limit)
+    push_opt(mut repeat, "startDate", s.start_ms)
+    push_opt(mut repeat, "endDate", s.end_ms)
+    repeat.push("count", json_u64(1))
+    push_opt(mut head, "limit", s.limit)
+    push_opt(mut head, "startDate", s.start_ms)
+    push_opt(mut head, "endDate", s.end_ms)
+    let run = options_json(s.job.options)
+    run.push("repeat", repeat.finish())
+    run.push("repeatJobKey", json_str(s.id))
+    run.push("prevMillis", json_u64(next))
+    let keys = keys_of(q, ["repeat", "delayed", "wait", "paused", "meta", "prioritized", "marker", "id", "events", "pc", "active"])
+    let args: Vec<Arg> = [
+        .Int(next.to_i64())
+        .Bytes(pack(head.finish())?)
+        .Text(s.id.clone())
+        .Text(s.job.data.clone())
+        .Bytes(pack(options_json(s.job.options).finish())?)
+        .Bytes(pack(run.finish())?)
+        .Int(now.to_i64())
+        .Text(q.key(""))
+        .Text("")
+    ]
+    match call_store(.Run { script: Script.add_job_scheduler(), keys, args })? {
+        .Int(n) => fail error_of_code(n)
+        .List(parts) if parts.len() > 0 => parts[0].as_text()
+        _ => fail .Store(.Protocol("unexpected reply to a scheduler"))
+    }
+}
+
+/// Adds the next run of the scheduler that made `job`. Every worker does this when it takes a
+/// scheduled job, before it runs it, so that a slow or failing job does not hold up the schedule.
+priv fn schedule_next(shop: Shop, job: Job) needs { Observer, Store, Zones, std.sys.Clock } {
+    if job.scheduler_id is .Some(id) {
+        let done = try advance(shop.q, job, id)
+        if done is .Err(e) { Observer.observe(.StoreFailed { queue: shop.q.name(), error: e }) }
+    }
+}
+
+priv fn number_in(o: std.json.Value, key: str) -> Option<u64> { o.get_view(key).and_then({ move v => v.as_u64() }) }
+priv fn word_in(o: std.json.Value, key: str) -> Option<str> { o.get_view(key).and_then({ move v => v.as_str() }) }
+
+priv fn advance(q: Queue, job: Job, id: str) needs { Store, Zones, std.sys.Clock } fails { Error } {
+    let options = std.json.Value.parse(job.options) ?? .Null
+    let .Some(repeat) = options.get_view("repeat") else { return }
+    let count = (number_in(repeat, "count") ?? 0) + 1
+    if number_in(repeat, "limit") is .Some(limit) { if count > limit { return } }
+    let now = now_ms()
+    let end = number_in(repeat, "endDate")
+    if end is .Some(e) { if now > e { return } }
+    let previous = number_in(options, "prevMillis") ?? 0
+    let next = match word_in(repeat, "pattern") {
+        .Some(pattern) => {
+            let zone = Zones.find(word_in(repeat, "tz") ?? "UTC")?
+            match Cron.parse(pattern)?.next_after(std.num.max(now, std.num.max(previous, number_in(repeat, "startDate") ?? 0)), zone) {
+                .Some(t) => t
+                .None => return
+            }
+        }
+        // The script works out the next time of a fixed interval.
+        .None => now
+    }
+    if end is .Some(e) { if next > e { return } }
+    let again = with_field(repeat.to_owned(), "count", json_u64(count))
+    let run = with_field(with_field(options, "repeat", again), "prevMillis", json_u64(next))
+    let base = keys_of(q, ["repeat", "delayed", "wait", "paused", "meta", "prioritized", "marker", "id", "events", "pc", job.id.clone(), "active"])
+    let args: Vec<Arg> = [.Int(next.to_i64()), .Text(id.clone()), .Text(job.data.clone()), .Bytes(pack(run)?), .Int(now.to_i64()), .Text(q.key("")), .Text(job.id.clone())]
+    let _ = call_store(.Run { script: Script.update_job_scheduler(), keys: base, args })?
+}
+
+/// `v` with one field set.
+priv fn with_field(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() { if keys[i] != key { out.push(keys[i], values[i]) } }
+    }
+    out.push(key, value)
+    out.finish()
+}
+
+priv fn info_of(id: str, next_ms: u64, fields: Vec<Reply>) -> SchedulerInfo {
+    let s = SchedulerInfo { id: id.clone(), name: "", cadence: .Every(0), next_ms }
+    let pattern: Option<str> = .None
+    let zone = "UTC"
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let value = fields[i + 1].as_text() ?? ""
+        match fields[i].as_text() ?? "" {
+            "name" => s.name = value
+            "every" => s.cadence = .Every(parse_ms(value) ?? 0)
+            "pattern" => pattern = .Some(value)
+            "tz" => zone = value
+            "ic" => s.runs = parse_ms(value) ?? 0
+            "limit" => s.limit = parse_ms(value)
+            "endDate" => s.end_ms = parse_ms(value)
+            "data" => s.data = value
+            _ => ()
+        }
+        i += 2
+    }
+    if pattern is .Some(p) { s.cadence = .Cron { pattern: p.clone(), zone } }
+    s
+}
+
+pub fn Queue.get_schedule(q: Queue, id: str) -> Option<SchedulerInfo> needs { Store } fails { Error } {
+    let r = call_store(.Run { script: Script.get_job_scheduler(), keys: [q.key("repeat")], args: [.Text(id.clone())] })?
+    if r is .List(parts) {
+        if parts.len() == 2 { if parts[0] is .List(fields) { return .Some(info_of(id, parse_ms(parts[1].as_text() ?? "0") ?? 0, fields)) } }
+    }
+    .None
+}
+
+/// Schedulers from `offset`, with the soonest run first.
+pub fn Queue.schedules(q: Queue, offset: u64, limit: u64) -> Vec<SchedulerInfo> needs { Store } fails { Error } {
+    if limit == 0 { return [] }
+    let .List(ids) = call_store(command(["ZRANGE", q.key("repeat"), "$offset", "${offset + limit - 1}"]))? else { return [] }
+    let out: Vec<SchedulerInfo> = []
+    for id in ids {
+        if q.get_schedule(id.as_text() ?? "")? is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// Removes a scheduler with its waiting run, and says whether there was one. A run that has started
+/// goes on.
+pub fn Queue.remove_schedule(q: Queue, id: str) -> bool needs { Store } fails { Error } {
+    let args: Vec<Arg> = [.Text(id.clone()), .Text(q.key(""))]
+    call_status(.Run { script: Script.remove_job_scheduler(), keys: keys_of(q, ["repeat", "delayed", "events"]), args })? == 0
+}

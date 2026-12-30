@@ -1,0 +1,37 @@
+/// The code in docs/jobs.md. Every example in the docs is part of a program here, and is tested.
+namespace bloodmq.guide
+
+@derive(std.Json)
+struct Invoice { order: u64, email: str }
+
+fn bill(q: bloodmq.Queue, invoice: Invoice) -> bloodmq.Added needs { bloodmq.Store, std.sys.Clock } fails { bloodmq.Error } {
+    q.add(bloodmq.NewJob.of("invoice", invoice))?
+}
+
+fn remind_tomorrow(q: bloodmq.Queue, invoice: Invoice) -> bloodmq.Added needs { bloodmq.Store, std.sys.Clock } fails { bloodmq.Error } {
+    q.add(bloodmq.NewJob.of("reminder", invoice).with(bloodmq.JobOptions {
+        // One reminder for each order, however often this runs.
+        id: "reminder-${invoice.order}"
+        delay_ms: 86_400_000
+        attempts: 8
+        backoff: .Exponential { delay_ms: 30_000, jitter: 0.5 }
+    }))?
+}
+
+/// Many edits in a row lead to one job, which has the latest text.
+fn reindex(q: bloodmq.Queue, document: u64, text: str) -> bloodmq.Added needs { bloodmq.Store, std.sys.Clock } fails { bloodmq.Error } {
+    q.add(bloodmq.NewJob.of("reindex", text).with(bloodmq.JobOptions {
+        delay_ms: 5_000
+        dedup: .Some(bloodmq.Dedup { id: "document-$document", replace: true })
+    }))?
+}
+
+/// All of them, or none.
+fn bill_all(q: bloodmq.Queue, invoices: Vec<Invoice>) -> Vec<bloodmq.Added> needs { bloodmq.Store, std.sys.Clock } fails { bloodmq.Error } {
+    q.add_all(invoices.map({ i => bloodmq.NewJob.of("invoice", i) }))?
+}
+
+/// Why the latest failures happened, newest first.
+fn failures(q: bloodmq.Queue) -> Vec<str> needs { bloodmq.Store } fails { bloodmq.Error } {
+    q.list(.Failed, 0, 20)?.map({ job => "${job.id}: ${job.failed_reason ?? "no reason"}" })
+}

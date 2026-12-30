@@ -1,0 +1,82 @@
+/// The program of the README: adds one job, and works until it is told to stop.
+namespace bloodmq.quickstart
+
+@derive(std.Json)
+struct Welcome { user_id: u64 }
+
+/// Does the work. It sees the job and decides what became of it.
+layer Mailer: bloodmq.Handler {
+    fn handle(job: bloodmq.Job) -> bloodmq.Outcome {
+        if job.name != "welcome" { return .FailPermanently("nothing here handles this name") }
+        let .Ok(w) = try std.json.decode<Welcome>(job.data) else { return .FailPermanently("this is not a Welcome") }
+        // A failure is tried again as long as the job has attempts left.
+        if w.user_id == 0 { return .Fail("the mail server is busy") }
+        .Complete("{\"sent\":true}")
+    }
+}
+
+/// Prints what happens. No event contains a payload.
+layer Print: bloodmq.Observer needs { std.sys.Stdio } {
+    fn observe(event: bloodmq.Event) { std.sys.Stdio.eprintln("$event") }
+}
+
+fn welcome(q: bloodmq.Queue, user_id: u64) -> bloodmq.Added needs { bloodmq.Store, std.sys.Clock } fails { bloodmq.Error } {
+    q.add(bloodmq.NewJob {
+        name: "welcome"
+        data: std.json.encode(Welcome { user_id })
+        // Asking twice for the same user adds one job.
+        options: bloodmq.JobOptions { id: "welcome-$user_id", attempts: 5, backoff: .Exponential { delay_ms: 60_000, jitter: 0.5 } }
+    })?
+}
+
+/// Works until SIGTERM or Ctrl-C, and then lets the running jobs finish.
+fn work(q: bloodmq.Queue, config: bloodmq.WorkerConfig) needs { bloodmq.Handler, bloodmq.Observer, bloodmq.Store, bloodmq.Zones, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } fails { bloodmq.Error, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Term, .Int])?
+    let stop = std.tasks.CancelSource.new()
+    let ended = scope {
+        let worker = fork {
+            let ended = try q.work(config, stop)
+            stop.cancel()
+            ended
+        }
+        while !stop.is_cancelled() {
+            let told = std.sys.Signals.wait(signals, .Some(200_000_000)) ?? .None
+            if told is .Some(_) { stop.cancel() }
+        }
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.tasks.CancelSource.close(move stop)
+    std.sys.Signals.close(move signals)?
+    ended?
+}
+
+pub fn main() fails { bloodmq.Error, bloodmq.StoreError, std.sys.IoError } {
+    let url = provide { std.sys.Host } { std.sys.Env.var("REDIS_URL") } ?? "redis://127.0.0.1:6379/0"
+    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.redis.Server(bloodmq.redis.Config { url }), bloodmq.Zones.System, Print, Mailer } {
+        let q = bloodmq.Queue.new("mail")?
+        let _ = welcome(q, 7)?
+        work(q, bloodmq.WorkerConfig { concurrency: 10 })?
+    }
+}
+
+test "a mail that cannot be sent is tried five times (sim)" {
+    // One hour passes here, and the test takes milliseconds.
+    provide { std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, bloodmq.Zones.UtcOnly, bloodmq.Observer.Silent, Mailer } {
+        let q = bloodmq.Queue.new("mail")?
+        let _ = welcome(q, 0)?
+        assert welcome(q, 0)? == bloodmq.Added.Duplicate("welcome-0")
+        let stop = std.tasks.CancelSource.new()
+        let ended = scope {
+            // Nothing gets lost in memory, so the worker need not look around every few seconds.
+            let worker = fork { q.work(bloodmq.WorkerConfig { idle_wait_ms: 3_600_000, stalled_check_ms: 3_600_000 }, stop)? }
+            let _ = try std.tasks.sleep(std.time.millis(3_600_000))
+            stop.cancel()
+            std.tasks.Task.join(move worker)
+        }
+        std.tasks.CancelSource.close(move stop)
+        ended?
+        let .Some(job) = q.get("welcome-0")? else { fail bloodmq.Error.JobNotFound }
+        assert job.attempts_made == 5
+        assert job.failed_reason == .Some("the mail server is busy")
+    }
+}

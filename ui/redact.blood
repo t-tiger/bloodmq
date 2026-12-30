@@ -1,0 +1,55 @@
+/// Hiding values before they leave the server.
+namespace bloodmq.ui
+
+/// What stands in for a hidden value.
+pub const REDACTED: str = "[redacted]"
+
+/// Field names that are hidden unless the program says otherwise.
+pub fn default_redact() -> Vec<str> {
+    ["password", "passwd", "secret", "token", "access_token", "refresh_token", "api_key", "authorization", "cookie", "private_key", "client_secret"]
+}
+
+/// `accessToken`, `access-token` and `ACCESS_TOKEN` are one name.
+priv fn plain_name(name: str) -> str {
+    let out = ""
+    for part in std.text.ascii_lower_str(name).split("_") { for p in part.split("-") { out.push(p) } }
+    out
+}
+
+/// The names to hide, in the form in which they are compared.
+priv fn plain_names(names: Vec<str>) -> Vec<str> { names.map({ n => plain_name(n) }) }
+
+priv fn redact_value(v: std.json.Value, hidden: Vec<str>) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() {
+                let name = plain_name(keys[i])
+                if hidden.any({ h => h == name }) { o.push(keys[i], .Str { value: REDACTED }) } else { o.push(keys[i], redact_value(values[i], hidden)) }
+            }
+            o.finish()
+        }
+        .List { items } => {
+            let out = std.buf.filled<std.json.Value>(items.len(), .Null)
+            for i in 0..items.len() { out[i] = redact_value(items[i], hidden) }
+            .List { items: move out }
+        }
+        // Some programs put JSON into a string.
+        .Str { value } if value.starts_with("{") || value.starts_with("[") => {
+            match try std.json.Value.parse(value) {
+                .Ok(inner) => .Str { value: redact_value(inner, hidden).encode() }
+                .Err(_) => v.clone()
+            }
+        }
+        _ => v.clone()
+    }
+}
+
+/// `text` as JSON without hidden values. Text that is not JSON cannot be checked, so none of it is shown.
+priv fn redact_text(text: str, hidden: Vec<str>) -> std.json.Value {
+    if hidden.len() == 0 { return std.json.Value.parse(text) ?? .Str { value: text.clone() } }
+    match try std.json.Value.parse(text) {
+        .Ok(v) => redact_value(v, hidden)
+        .Err(_) => .Str { value: REDACTED }
+    }
+}

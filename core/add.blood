@@ -1,0 +1,103 @@
+namespace bloodmq
+
+/// Where a new job hangs in a flow.
+priv struct Placement {
+    parent: Option<ParentRef> = .None
+    policy: OnChildFailure = .Wait
+    /// The parent must not be released by this job alone, because its siblings are still to come.
+    defer_release: bool = false
+}
+
+priv fn pack(v: std.json.Value) -> Vec<u8> fails { Error } {
+    try { msgpack.encode_value(to_msgpack(v))? } catch { _ => fail .Invalid("the options cannot be encoded") }
+}
+
+/// The three arguments that every adding script reads.
+priv fn add_args(q: Queue, job: NewJob, options: std.json.Value, place: Placement, now: u64) -> Vec<Arg> fails { Error } {
+    let parent_key: Option<str> = match place.parent {
+        .Some(p) => .Some("${p.queue}:${p.id}")
+        .None => .None
+    }
+    let parent: std.json.Value = match place.parent {
+        .Some(p) => {
+            let o = std.json.object()
+            o.push("id", json_str(p.id))
+            o.push("queueKey", json_str(p.queue))
+            if policy_flag(place.policy) is .Some(flag) { o.push(flag, .Bool { value: true }) }
+            o.finish()
+        }
+        .None => .Null
+    }
+    let dedup_key: Option<str> = match job.options.dedup {
+        .Some(d) => .Some(q.key("de:${d.id}"))
+        .None => .None
+    }
+    let head: Vec<msgpack.Value> = [
+        .Str(q.key(""))
+        .Str(job.options.id.clone())
+        .Str(job.name.clone())
+        .Uint(now)
+        to_msgpack(json_opt(parent_key))
+        to_msgpack(json_opt(parent_key.map({ move k => "$k:dependencies" })))
+        to_msgpack(parent)
+        .Nil
+        to_msgpack(json_opt(dedup_key))
+        if place.defer_release { .Int(1) } else { .Nil }
+    ]
+    let packed = try { msgpack.encode_value(.Array(move head))? } catch { _ => fail .Invalid("the job cannot be encoded") }
+    [.Bytes(packed), .Text(job.data.clone()), .Bytes(pack(options)?)]
+}
+
+priv fn add_call(q: Queue, job: NewJob, now: u64) -> Call fails { Error } {
+    check_job(job, q.max_payload_bytes)?
+    placed_call(q, job, Placement {}, now)?
+}
+
+/// The call that adds a job without children.
+priv fn placed_call(q: Queue, job: NewJob, place: Placement, now: u64) -> Call fails { Error } {
+    let args = add_args(q, job, placed_options(job, place), place, now)?
+    if job.options.delay_ms > 0 {
+        .Run { script: Script.add_delayed_job_reporting(), keys: keys_of(q, ["marker", "meta", "id", "delayed", "completed", "events"]), args }
+    } else if job.options.priority > 0 {
+        .Run { script: Script.add_prioritized_job_reporting(), keys: keys_of(q, ["marker", "meta", "id", "prioritized", "delayed", "completed", "active", "events", "pc"]), args }
+    } else {
+        .Run { script: Script.add_standard_job_reporting(), keys: keys_of(q, ["wait", "paused", "meta", "id", "completed", "delayed", "active", "events", "marker"]), args }
+    }
+}
+
+priv fn read_added(r: Reply) -> Added fails { Error } {
+    if r.as_int() is .Some(code) { fail error_of_code(code) }
+    let .List(parts) = r else { fail .Store(.Protocol("unexpected reply to add")) }
+    if parts.len() != 2 { fail .Store(.Protocol("unexpected reply to add")) }
+    let id = parts[1].as_text() ?? ""
+    match parts[0] {
+        .Int(0) => .Created(id)
+        .Int(1) => .Duplicate(id)
+        _ => .Deduplicated(id)
+    }
+}
+
+/// Fails with the reason for which `Queue.add` would refuse the job before it calls Redis.
+pub fn Queue.check(q: Queue, job: NewJob) fails { Error } { check_job(job, q.max_payload_bytes)? }
+
+/// Adds one job.
+pub fn Queue.add(q: Queue, job: NewJob) -> Added needs { Store, std.sys.Clock } fails { Error } {
+    let call = add_call(q, job, now_ms())?
+    read_added(call_store(call)?)?
+}
+
+/// Adds jobs in order, all together or not at all, and answers once for each.
+pub fn Queue.add_all(q: Queue, jobs: Vec<NewJob>) -> Vec<Added> needs { Store, std.sys.Clock } fails { Error } {
+    let now = now_ms()
+    let calls: Vec<Call> = []
+    for job in jobs { calls.push(add_call(q, job, now)?) }
+    let replies = try { Store.batch(calls, true)? } catch { e => fail .Store(e) }
+    let out: Vec<Added> = []
+    for r in replies {
+        match r {
+            .Ok(v) => out.push(read_added(v)?)
+            .Err(e) => fail .Store(e.clone())
+        }
+    }
+    out
+}
