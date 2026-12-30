@@ -3,10 +3,11 @@
 //
 // It starts a private Redis server on port 26379, and PostgreSQL in Docker on port 26432. The fault
 // tests start their own servers, from 26381 on, and the browser checks theirs, from 26390 on.
+// It runs one command for each processor core at a time, or as many as JOBS says.
 import { execFile, spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,8 +18,16 @@ process.env.BLOOD_NO_VERDICT_CACHE = '1';
 const run = (cmd, args) => new Promise(done => {
   const started = Date.now();
   execFile(cmd, args, { cwd: root, maxBuffer: 1 << 28 }, (error, stdout, stderr) =>
-    done({ ok: !error, out: stdout + stderr, seconds: (Date.now() - started) / 1000 }));
+    done({ ok: !error, out: stdout + stderr, stdout, seconds: (Date.now() - started) / 1000 }));
 });
+// One heavy command for each core at a time. A test that has to share its core can run out of time.
+let free = Number(process.env.JOBS) || Math.max(2, availableParallelism());
+const queue = [];
+async function runInTurn(cmd, args) {
+  if (free > 0) free--;
+  else await new Promise(turn => queue.push(turn));
+  try { return await run(cmd, args); } finally { if (queue.length) queue.shift()(); else free++; }
+}
 const listening = port => new Promise(done => {
   const socket = connect(port, '127.0.0.1');
   socket.on('connect', () => { socket.destroy(); done(true); });
@@ -42,7 +51,8 @@ async function postgres() {
   if (await listening(26432)) { console.log('using the PostgreSQL server that already listens on 26432'); return true; }
   const r = await run('docker', ['run', '--rm', '-d', '-p', '127.0.0.1:26432:5432', '-e', 'POSTGRES_HOST_AUTH_METHOD=trust', 'postgres:17-alpine']);
   if (!r.ok) return false;
-  container = r.out.trim().split('\n').pop();
+  // While it fetches the image, Docker writes about that to stderr.
+  container = r.stdout.trim();
   // The image starts the server twice. Only the second one listens on TCP.
   for (let i = 0; i < 150; i++) {
     if ((await run('docker', ['exec', container, 'pg_isready', '-h', '127.0.0.1'])).ok) return true;
@@ -68,7 +78,7 @@ try {
   if (!results[0].ok) process.exitCode = 1;
   else {
     // `blood check` also reads test files, so only a build shows that a program works without them.
-    const builds = EXAMPLES.map(e => run('blood', ['build', `bloodmq.${e}.main`, '-o', join(dir, e)]).then(r => report(`build ${e}`, r, true)));
+    const builds = EXAMPLES.map(e => runInTurn('blood', ['build', `bloodmq.${e}.main`, '-o', join(dir, e)]).then(r => report(`build ${e}`, r, true)));
     const list = await run('blood', ['test', '--list', ...wanted.flatMap(t => ['-k', t])]);
     let names = [...list.out.matchAll(/^bloodmq\.(?:tests|quickstart|embedded|guide)\.(.*) \(depth/gm)].map(m => m[1]);
     if (names.some(n => n.endsWith('(postgres)')) && !(await postgres())) {
@@ -81,9 +91,9 @@ try {
     const split = (items, n) => Array.from({ length: n }, (_, i) => items.filter((_, j) => j % n === i));
     const shards = [...split(sims, 6).map((s, i) => [`sim ${i + 1}`, s]), ...split(others, 3).map((s, i) => [`redis ${i + 1}`, s]), ['faults', faults]].filter(([, s]) => s.length);
     let passed = 0;
-    const browser = run('node', [join('tools', 'ui-test.mjs'), ...wanted]);
+    const browser = runInTurn('node', [join('tools', 'ui-test.mjs'), ...wanted]);
     await Promise.all(shards.map(async ([name, tests]) => {
-      const r = await run('blood', ['test', '--db', join('.cache', name.replace(' ', '-')), ...tests.flatMap(t => ['-k', t])]);
+      const r = await runInTurn('blood', ['test', '--db', join('.cache', name.replace(' ', '-')), ...tests.flatMap(t => ['-k', t])]);
       const n = Number(/passed=(\d+)/.exec(r.out)?.[1] ?? 0);
       passed += n;
       if (n < tests.length) r.ok = false;
