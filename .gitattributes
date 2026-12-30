@@ -1,6 +1,7 @@
 * text=auto eol=lf
 *.png binary
 core/scripts_gen.blood linguist-generated
+sim/compiled_gen.blood linguist-generated
 ui/assets.blood linguist-generated
 tests/redis_tests.blood linguist-generated
 tests/sim_tests.blood linguist-generated

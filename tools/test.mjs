@@ -1,5 +1,6 @@
-// Runs every check: generated files, types, and all tests in parallel shards.
-// Usage: node tools/test.mjs [TEXT...]   where TEXT selects tests whose name contains it.
+// Runs every check: generated files, types, and all tests, a few commands at a time.
+// Usage: node tools/test.mjs [--no-install] [TEXT...]   where TEXT selects tests whose name contains it.
+// --no-install leaves out tools/install-test.mjs, for CI, which runs it on another machine.
 //
 // It starts a private Redis server on port 26379, and PostgreSQL in Docker on port 26432. The fault
 // tests start their own servers, from 26381 on, and the browser checks theirs, from 26390 on.
@@ -21,12 +22,15 @@ const run = (cmd, args) => new Promise(done => {
     done({ ok: !error, out: stdout + stderr, stdout, seconds: (Date.now() - started) / 1000 }));
 });
 // One heavy command for each core at a time. A test that has to share its core can run out of time.
-let free = Number(process.env.JOBS) || Math.max(2, availableParallelism());
+// Commands start in the order in which they are given. One that uses more cores says so with `cores`.
+const slots = Number(process.env.JOBS) || Math.max(2, availableParallelism());
+let free = slots;
 const queue = [];
-async function runInTurn(cmd, args) {
-  if (free > 0) free--;
-  else await new Promise(turn => queue.push(turn));
-  try { return await run(cmd, args); } finally { if (queue.length) queue.shift()(); else free++; }
+const next = () => { while (queue.length && queue[0].cores <= free) { const q = queue.shift(); free -= q.cores; q.start(); } };
+async function runInTurn(cmd, args, cores = 1) {
+  cores = Math.min(cores, slots);
+  await new Promise(start => { queue.push({ cores, start }); next(); });
+  try { return await run(cmd, args); } finally { free += cores; next(); }
 }
 const listening = port => new Promise(done => {
   const socket = connect(port, '127.0.0.1');
@@ -61,7 +65,8 @@ async function postgres() {
   return false;
 }
 
-const wanted = process.argv.slice(2);
+const wanted = process.argv.slice(2).filter(a => a !== '--no-install');
+const installs = !wanted.length && !process.argv.includes('--no-install');
 let failed = false;
 const report = (name, r, always) => {
   if (!r.ok) failed = true;
@@ -77,8 +82,6 @@ try {
   checks.forEach(([name], i) => report(name, results[i + 1], true));
   if (!results[0].ok) process.exitCode = 1;
   else {
-    // `blood check` also reads test files, so only a build shows that a program works without them.
-    const builds = EXAMPLES.map(e => runInTurn('blood', ['build', `bloodmq.${e}.main`, '-o', join(dir, e)]).then(r => report(`build ${e}`, r, true)));
     const list = await run('blood', ['test', '--list', ...wanted.flatMap(t => ['-k', t])]);
     let names = [...list.out.matchAll(/^bloodmq\.(?:tests|quickstart|embedded|guide)\.(.*) \(depth/gm)].map(m => m[1]);
     if (names.some(n => n.endsWith('(postgres)')) && !(await postgres())) {
@@ -88,24 +91,34 @@ try {
     const faults = names.filter(n => n.endsWith('(faults)'));
     const sims = names.filter(n => n.endsWith('(sim)'));
     const others = names.filter(n => !faults.includes(n) && !sims.includes(n));
+    // Each command builds the code for itself, so a few big ones finish sooner than many small ones.
     const split = (items, n) => Array.from({ length: n }, (_, i) => items.filter((_, j) => j % n === i));
-    const shards = [...split(sims, 6).map((s, i) => [`sim ${i + 1}`, s]), ...split(others, 3).map((s, i) => [`redis ${i + 1}`, s]), ['faults', faults]].filter(([, s]) => s.length);
+    const shards = [['redis', others], ['faults', faults], ...split(sims, 3).map((s, i) => [`sim ${i + 1}`, s])].filter(([, s]) => s.length);
     let passed = 0;
-    const browser = runInTurn('node', [join('tools', 'ui-test.mjs'), ...wanted]);
-    await Promise.all(shards.map(async ([name, tests]) => {
+    const shard = async ([name, tests]) => {
       const r = await runInTurn('blood', ['test', '--db', join('.cache', name.replace(' ', '-')), ...tests.flatMap(t => ['-k', t])]);
       const n = Number(/passed=(\d+)/.exec(r.out)?.[1] ?? 0);
       passed += n;
       if (n < tests.length) r.ok = false;
       report(`${name}: ${n} of ${tests.length} passed`, r, true);
-    }));
-    await Promise.all(builds);
-    const ui = await browser;
-    const none = / 0 of 0 /.test(` ${ui.out}`);
-    if (none) ui.ok = true;
-    report(`browser: ${ui.out.trim().split('\n').pop()}`, ui, true);
-    // It compiles three projects from nothing. Next to the tests above it would make them late.
-    if (!wanted.length) report('installed in other projects', await run('node', [join('tools', 'install-test.mjs')]), true);
+    };
+    let none = false;
+    const browser = async () => {
+      const ui = await runInTurn('node', [join('tools', 'ui-test.mjs'), ...wanted]);
+      none = / 0 of 0 /.test(` ${ui.out}`);
+      if (none) ui.ok = true;
+      report(`browser: ${ui.out.trim().split('\n').pop()}`, ui, true);
+    };
+    // `blood check` also reads test files, so only a build shows that a program works without them.
+    // They share one database, which serves one build at a time.
+    const builds = async () => {
+      for (const e of EXAMPLES) report(`build ${e}`, await runInTurn('blood', ['build', `bloodmq.${e}.main`, '-o', join(dir, e)]), true);
+    };
+    const install = async () => report('installed in other projects', await runInTurn('node', [join('tools', 'install-test.mjs')], 3), true);
+    // Some tests measure how late a job starts, so nothing heavy runs next to those that use real time.
+    const timed = shards.filter(([name]) => !name.startsWith('sim'));
+    await Promise.all([...timed.map(shard), browser()]);
+    await Promise.all([...shards.filter(s => !timed.includes(s)).map(shard), builds(), installs && install()]);
     console.log(`${passed} of ${names.length} tests passed`);
     if (names.length === 0 && none) failed = true;
   }

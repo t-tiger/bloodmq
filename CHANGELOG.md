@@ -3,6 +3,11 @@
 This follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org). Until 1.0, a minor version can change the API.
 
+## Unreleased
+
+- Tests on `bloodmq.sim.Memory` run several times faster. It compiles the Lua scripts when the test is
+  built, and keeps one Lua state between calls.
+
 ## 0.1.0 (2026-12-30)
 
 The first version.

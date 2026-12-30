@@ -40,7 +40,16 @@ export async function launch() {
     const m = JSON.parse(data);
     if (m.id) { const w = waiting.get(m.id); waiting.delete(m.id); if (m.error) w.fail(new Error(m.error.message)); else w.done(m.result); } else pages.get(m.sessionId)?.(m);
   };
-  const send = (method, params = {}, sessionId) => new Promise((done, fail) => { waiting.set(++last, { done, fail }); socket.send(JSON.stringify({ id: last, method, params, sessionId })); });
+  // Something else can end the browser. Its answers then never come, so whoever waits for one is told.
+  let gone = null;
+  const over = () => {
+    gone ??= new Error(`The browser has ended (${child.signalCode ?? child.exitCode ?? 'it closed the connection'})`);
+    for (const w of waiting.values()) w.fail(gone);
+    waiting.clear();
+  };
+  child.on('exit', over);
+  socket.onclose = over;
+  const send = (method, params = {}, sessionId) => new Promise((done, fail) => { if (gone) return fail(gone); waiting.set(++last, { done, fail }); socket.send(JSON.stringify({ id: last, method, params, sessionId })); });
 
   async function open(address, { width = 1280, height = 860, dark = false, scale = 1 } = {}) {
     const { browserContextId } = await send('Target.createBrowserContext');
@@ -67,7 +76,7 @@ export async function launch() {
       async until(code, ms = 8000) {
         const end = Date.now() + ms;
         for (;;) {
-          const v = await page.eval(code).catch(() => null);
+          const v = await page.eval(code).catch(e => { if (gone) throw e; return null; });
           if (v) return v;
           if (Date.now() > end) throw new Error(`Still waiting for ${code}\nThe page says: ${await page.eval('document.body.innerText.slice(0, 1500)')}`);
           await new Promise(r => setTimeout(r, 40));
@@ -89,5 +98,5 @@ export async function launch() {
     };
     return page;
   }
-  return { open, async close() { await send('Browser.close').catch(() => {}); socket.close(); await new Promise(r => (child.exitCode !== null ? r() : child.on('exit', r))); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
+  return { open, async close() { await send('Browser.close').catch(() => {}); socket.close(); await new Promise(r => (child.exitCode !== null || child.signalCode !== null ? r() : child.on('exit', r))); rmSync(dir, { recursive: true, force: true, maxRetries: 5 }); } };
 }

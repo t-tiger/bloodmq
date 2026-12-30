@@ -32,6 +32,7 @@ a user of the public API gets.
 | Command | Does |
 |---|---|
 | `node tools/test.mjs [TEXT...]` | Everything: generated files, types, docs, example builds, all tests, browser checks, installation |
+| `node tools/test.mjs --no-install` | The same without the installation, which CI runs as a job of its own |
 | `node tools/ui-test.mjs [TEXT...]` | Only the browser checks |
 | `node tools/install-test.mjs` | Only the installation into other projects |
 | `node tools/check-docs.mjs` | Only the examples, links and pictures in the docs |

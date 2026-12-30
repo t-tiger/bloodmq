@@ -32,7 +32,19 @@ jobs:
       # The package starts a server on 6379, which the tests do not use.
       - run: sudo systemctl stop redis-server
       - run: npm ci --prefix interop
-      - run: node tools/test.mjs
+      - run: node tools/test.mjs --no-install
+
+  install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: anomalyco/blood/.github/actions/setup-blood@v0.0.26
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: sudo apt-get update && sudo apt-get install -y clang lld
+      - run: node tools/install-test.mjs
 
   # Breaks the code on purpose, to see whether the tests notice. It takes long, so it runs once a week.
   mutate:

@@ -2,10 +2,21 @@
 namespace bloodmq.sim
 
 
+/// What runs the scripts. Like Redis, it keeps one Lua state, because a new one costs more than most
+/// scripts do.
+priv struct Engine {
+    chunks: Map<str, lua.Chunk>
+    vm: Option<lua.Vm>
+    runs: u64
+}
+
+/// A state is replaced after this many scripts, long before it reaches its limits.
+priv const RUNS_PER_STATE: u64 = 200
+
 priv struct Mem {
     db: std.sync.Shared<std.sync.Mutex<Db>>
-    /// Held for a whole call, so that calls are atomic. It keeps the scripts that were compiled.
-    gate: std.sync.Shared<std.sync.Mutex<Map<str, lua.Chunk>>>
+    /// Held for a whole call, so that calls are atomic.
+    gate: std.sync.Shared<std.sync.Mutex<Engine>>
     waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>
     tickets: std.sync.Shared<std.sync.Atomic<u64>>
 }
@@ -19,7 +30,7 @@ priv linear struct Waiting {
 priv fn mem_new() -> Mem {
     Mem {
         db: std.sync.Shared.new_mutex(db_new())
-        gate: std.sync.Shared.new_mutex(Map.new<str, lua.Chunk>())
+        gate: std.sync.Shared.new_mutex(Engine { chunks: Map.new<str, lua.Chunk>(), vm: .None, runs: 0 })
         waiters: std.sync.Shared.new_mutex(Vec.new_linear<Waiting>())
         tickets: std.sync.Shared.new_atomic<u64>(0)
     }
@@ -44,14 +55,14 @@ pub layer Memory: bloodmq.Store needs { std.sys.Clock } {
     defer mem_close(move m)
 
     fn call(call: bloodmq.Call) -> bloodmq.Reply fails { bloodmq.StoreError } {
-        let r = std.sync.Shared.with_mutex(m.gate, { mut chunks => try run_call(m, mut chunks, call) })
+        let r = std.sync.Shared.with_mutex(m.gate, { mut e => try run_call(m, mut e, call) })
         wake(m)
         r?
     }
     fn batch(calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> fails { bloodmq.StoreError } {
-        let out = std.sync.Shared.with_mutex(m.gate, { mut chunks =>
+        let out = std.sync.Shared.with_mutex(m.gate, { mut e =>
             let out: Vec<Result<bloodmq.Reply, bloodmq.StoreError>> = []
-            for c in calls { out.push(try run_call(m, mut chunks, c)) }
+            for c in calls { out.push(try run_call(m, mut e, c)) }
             out
         })
         wake(m)
@@ -64,7 +75,15 @@ pub layer Memory: bloodmq.Store needs { std.sys.Clock } {
 
 priv fn lua_failed(script: str, e: lua.Error) -> bloodmq.StoreError { .Server("$script: ${e.message}") }
 
-priv fn run_call(m: Mem, mut chunks: Map<str, lua.Chunk>, call: bloodmq.Call) -> bloodmq.Reply needs { std.sys.Clock } fails { bloodmq.StoreError } {
+priv fn compile_script(s: bloodmq.Script) -> lua.Chunk fails { lua.Error } { lua.compile(std.bytes.of_str("$PRELUDE\n${s.source}"))? }
+
+priv fn new_state() -> lua.Vm fails { lua.Error } {
+    let vm = lua.Vm.new()?
+    for f in HOST_FUNCTIONS { vm.register_fn(f)? }
+    vm
+}
+
+priv fn run_call(m: Mem, mut engine: Engine, call: bloodmq.Call) -> bloodmq.Reply needs { std.sys.Clock } fails { bloodmq.StoreError } {
     let now = std.sys.Clock.wall().ns / 1_000_000
     std.sync.Shared.with_mutex(m.db, { mut d => d.now_ms = now.to_u64() })
     match call {
@@ -74,18 +93,31 @@ priv fn run_call(m: Mem, mut chunks: Map<str, lua.Chunk>, call: bloodmq.Call) ->
             run_words(m, words)?
         }
         .Run { script, keys, args } => {
-            if !chunks.contains(script.sha) {
-                chunks.insert(script.sha.clone(), try { lua.compile(std.bytes.of_str("$PRELUDE\n${script.source}"))? } catch { e => fail lua_failed(script.name, e) })
+            if !engine.chunks.contains(script.sha) {
+                let chunk = match ready_chunk(script) {
+                    .Some(c) => c
+                    .None => try { compile_script(script)? } catch { e => fail lua_failed(script.name, e) }
+                }
+                engine.chunks.insert(script.sha.clone(), chunk)
             }
-            let .Some(chunk) = chunks.get_view(script.sha) else { fail .Protocol("lost a compiled script") }
             let result = try {
-                let vm = lua.Vm.new()?
-                for f in HOST_FUNCTIONS { vm.register_fn(f)? }
+                // A script that fails leaves no state behind for the next one.
+                let vm = match std.mem.replace(mut engine.vm, .None) {
+                    .Some(v) if engine.runs < RUNS_PER_STATE => v
+                    _ => {
+                        engine.runs = 0
+                        new_state()?
+                    }
+                }
+                let .Some(chunk) = engine.chunks.get_view(script.sha) else { fail lua.Error.host("lost a compiled script") }
                 vm.set_global("KEYS", list_value(keys.map({ k => lua.Value.from_str(k) })))?
                 vm.set_global("ARGV", list_value(args.map({ a => arg_value(a) })))?
-                provide { ScriptHost(m.db) } {
+                let answer = provide { ScriptHost(m.db) } {
                     vm.run_with_host(chunk)?
                 }
+                engine.runs += 1
+                engine.vm = .Some(vm)
+                answer
             } catch { e => fail lua_failed(script.name, e) }
             from_lua(result)?
         }
@@ -149,7 +181,7 @@ priv fn wait_marker_in(m: Mem, key: str, timeout_ms: u64) -> Option<bloodmq.Mark
         let slot = Waiting { key: key.clone(), ticket, flag: flag.share() }
         std.sync.Shared.with_mutex(m.waiters, { mut v => v.push_linear(move slot) })
         // The flag is up before this look, so a marker that arrives now cannot be missed.
-        let got = std.sync.Shared.with_mutex(m.gate, { mut _chunks => try take_marker(m, key) })
+        let got = std.sync.Shared.with_mutex(m.gate, { mut _e => try take_marker(m, key) })
         let now = std.sys.Clock.now()
         let done = !(got is .Ok(.None)) || now >= until || std.tasks.scope_cancelled()
         let woken = if done { false } else { std.sync.Shared.with(flag, { f => f.wait_cancel(.Some(until - now)) }) }
