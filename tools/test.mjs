@@ -1,6 +1,8 @@
 // Runs every check: generated files, types, and all tests, a few commands at a time.
-// Usage: node tools/test.mjs [--no-install] [TEXT...]   where TEXT selects tests whose name contains it.
-// --no-install leaves out tools/install-test.mjs, for CI, which runs it on another machine.
+// Usage: node tools/test.mjs [--no-install] [--part=real|virtual] [TEXT...]
+// TEXT selects tests whose name contains it. --no-install leaves out tools/install-test.mjs.
+// --part=real runs only the tests that use real time, --part=virtual only the rest. Both leave out the
+// installation. CI runs the three on machines of their own.
 //
 // It starts a private Redis server on port 26379, and PostgreSQL in Docker on port 26432. The fault
 // tests start their own servers, from 26381 on, and the browser checks theirs, from 26390 on.
@@ -65,8 +67,11 @@ async function postgres() {
   return false;
 }
 
-const wanted = process.argv.slice(2).filter(a => a !== '--no-install');
-const installs = !wanted.length && !process.argv.includes('--no-install');
+const flags = process.argv.slice(2).filter(a => a.startsWith('--'));
+const wanted = process.argv.slice(2).filter(a => !a.startsWith('--'));
+for (const f of flags) if (!['--no-install', '--part=real', '--part=virtual'].includes(f)) throw new Error(`Unknown option ${f}`);
+const part = name => !flags.some(f => f.startsWith('--part=')) || flags.includes(`--part=${name}`);
+const installs = !wanted.length && !flags.length;
 let failed = false;
 const report = (name, r, always) => {
   if (!r.ok) failed = true;
@@ -84,6 +89,7 @@ try {
   else {
     const list = await run('blood', ['test', '--list', ...wanted.flatMap(t => ['-k', t])]);
     let names = [...list.out.matchAll(/^bloodmq\.(?:tests|quickstart|embedded|guide)\.(.*) \(depth/gm)].map(m => m[1]);
+    names = names.filter(n => part(n.endsWith('(sim)') ? 'virtual' : 'real'));
     if (names.some(n => n.endsWith('(postgres)')) && !(await postgres())) {
       names = names.filter(n => !n.endsWith('(postgres)'));
       console.log('SKIP the PostgreSQL tests, because Docker did not start one');
@@ -117,8 +123,8 @@ try {
     const install = async () => report('installed in other projects', await runInTurn('node', [join('tools', 'install-test.mjs')], 3), true);
     // Some tests measure how late a job starts, so nothing heavy runs next to those that use real time.
     const timed = shards.filter(([name]) => !name.startsWith('sim'));
-    await Promise.all([...timed.map(shard), browser()]);
-    await Promise.all([...shards.filter(s => !timed.includes(s)).map(shard), builds(), installs && install()]);
+    await Promise.all([...timed.map(shard), part('real') && browser()]);
+    await Promise.all([...shards.filter(s => !timed.includes(s)).map(shard), part('virtual') && builds(), installs && install()]);
     console.log(`${passed} of ${names.length} tests passed`);
     if (names.length === 0 && none) failed = true;
   }
