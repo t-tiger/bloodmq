@@ -3,7 +3,7 @@
 This follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org). Until 1.0, a minor version can change the API.
 
-## Unreleased
+## 0.2.0 (2026-12-31)
 
 - **Breaking:** bloodmq needs Blood 0.0.28.
 - **Breaking:** `bloodmq.redis.Server` needs a `tls.Tls`, so a program chooses its TLS. Add `tls` to the

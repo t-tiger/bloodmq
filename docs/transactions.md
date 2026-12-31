@@ -26,7 +26,7 @@ fn relay(stop: std.tasks.CancelSource) needs { bloodmq.Store, sql.Db, std.Log, s
 1. Add these to the `deps` of [your `package.blood`](getting-started.md#1-install):
 
    ```blood
-        Dep { name: "bloodmq.outbox", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "outbox" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "bloodmq.outbox", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.2.0", path: "outbox" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
    ```
 

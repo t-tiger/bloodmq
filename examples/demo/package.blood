@@ -1,6 +1,6 @@
 Package {
     name: "bloodmq.demo"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "bloodmq.demo.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
     deps: [

@@ -1,6 +1,6 @@
 Package {
     name: "bloodmq.guide"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Env, .Tty]
     deps: [

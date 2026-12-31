@@ -25,7 +25,7 @@ try {
   await run(repo, 'git', 'init', '-q', '-b', 'main');
   await run(repo, 'git', 'add', '-A');
   await run(repo, 'git', '-c', 'user.name=test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'test');
-  await run(repo, 'git', 'tag', 'v0.1.0');
+  await run(repo, 'git', 'tag', 'v0.2.0');
 
   const manifest = blocks('docs/getting-started.md').find(b => b.startsWith('Package {'));
   const deps = page => blocks(page).find(b => /^\s*Dep \{/.test(b));

@@ -17,9 +17,9 @@ Package {
     version: "0.1.0"
     entry: "app.main"
     deps: [
-        Dep { name: "bloodmq", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "core" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
-        Dep { name: "bloodmq.redis", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "redis" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
-        Dep { name: "bloodmq.sim", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "sim" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "bloodmq", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.2.0", path: "core" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "bloodmq.redis", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.2.0", path: "redis" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "bloodmq.sim", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.2.0", path: "sim" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [

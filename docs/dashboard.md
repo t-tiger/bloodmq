@@ -45,7 +45,7 @@ Add these to the `deps` of [your `package.blood`](getting-started.md#1-install),
 `blood pkg lock`:
 
 ```blood
-        Dep { name: "bloodmq.ui", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "ui" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bloodmq.ui", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.2.0", path: "ui" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
 ```
 

@@ -69,4 +69,4 @@ By contributing, you agree that your work is under the [MIT license](LICENSE).
 1. Set `version` in every `package.blood`, and the tag in the docs.
 2. Move the lines under "Unreleased" in `CHANGELOG.md` to the new version.
 3. Run `node tools/test.mjs` and `node tools/mutate.mjs`.
-4. Tag the commit: `git tag v0.1.0 && git push --tags`. Blood has no registry, so the tag is the release.
+4. Tag the commit: `git tag v0.2.0 && git push --tags`. Blood has no registry, so the tag is the release.
