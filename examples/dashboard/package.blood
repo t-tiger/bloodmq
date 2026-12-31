@@ -8,5 +8,6 @@ Package {
         Dep { name: "bloodmq.redis", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "bloodmq.ui", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

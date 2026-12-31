@@ -40,7 +40,7 @@ a user of the public API gets.
 | `node tools/mutate.mjs [TEXT...]` | Breaks the code on purpose |
 | `node tools/trace.mjs` | Lists the tests of each requirement |
 
-They need Blood 0.0.26, Node, `redis-server` and `redis-cli`. Run `npm ci` in
+They need Blood 0.0.28, Node, `redis-server` and `redis-cli`. Run `npm ci` in
 `interop/` once for the reference implementation. The browser checks use a
 headless Chrome: the one of Playwright, or the one that `CHROME` names. The
 PostgreSQL test needs Docker, and is left out with a message where there is none.

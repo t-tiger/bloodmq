@@ -29,7 +29,7 @@ layer Brief: bloodmq.Handler {
 }
 
 test "KEE-02 a worker without settings keeps 1,000 completed and 5,000 failed jobs" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, bloodmq.Observer.Silent, Brief } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, bloodmq.Observer.Silent, Brief } {
         let q = fresh_queue()?
         let kinds: Vec<(str, u64)> = [("good", 1_020), ("bad", 5_020)]
         for (name, n) in kinds {
@@ -81,7 +81,7 @@ priv fn hides<T>(r: Result<T, bloodmq.Error>) -> bool {
 }
 
 test "OBS-02 no log line and no error contains a payload or a result" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Captured, bloodmq.Observer.Log, Notebook, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Captured, bloodmq.Observer.Log, Notebook, Scripted } {
         let q = fresh_queue()?
         let _ = q.add(job("fine", ["ok:\"hunter2\""]))?
         let _ = q.add(job("again", ["fail:a", "ok:\"hunter2\""]).with(bloodmq.JobOptions { attempts: 2 }))?
@@ -158,7 +158,7 @@ priv fn exercise(q: bloodmq.Queue) needs { bloodmq.Handler, bloodmq.Observer, bl
 }
 
 test "STO-04 the same work leaves the same data in both stores" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.Zones.System, bloodmq.Observer.Silent } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks, bloodmq.Zones.System, bloodmq.Observer.Silent } {
         let name = fresh_queue()?.name()
         let q = bloodmq.Queue.new(name)?
         let real = provide { bloodmq.redis.Server(test_config()), Notebook, Scripted } {
@@ -176,7 +176,7 @@ test "STO-04 the same work leaves the same data in both stores" {
 
 // Real threads are the point here, so this does not run in virtual time.
 test "RUN-02 a worker runs 64 jobs at once, the most it can (redis)" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         let q = fresh_queue()?
         for i in 0..96 { let _ = q.add(job("j$i", ["sleep:700 ok:1"]))? }
         let config = quick()

@@ -127,7 +127,7 @@ test "OUT-02 a relay that stops at any point loses no job and adds none twice (s
 }
 
 test "OUT-01, OUT-02 the outbox works on PostgreSQL, with relays side by side (postgres)" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.redis.Server(test_config()), sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(TEST_PG)?)) } {
+    provide { std.sys.Host, tls.Disabled, crypto.Unaudited, std.tasks.PoolTasks, bloodmq.redis.Server(test_config()), sql.pg.Open(sql.pg.PoolConfig.from_pg(pg.Config.from_url(TEST_PG)?)) } {
         commit_decides(fresh_queue()?)?
         survives_crashes(fresh_queue()?)?
         keeps_options(fresh_queue()?)?

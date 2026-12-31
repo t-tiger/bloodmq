@@ -3,7 +3,7 @@
 namespace bloodmq.redis
 
 pub struct Config {
-    /// `redis://user:password@host:port/db`. `rediss://` uses Blood's unaudited TLS.
+    /// `redis://user:password@host:port/db`. `rediss://` uses the `tls.Tls` that the program provides.
     url: str
     /// Most connections for ordinary calls. Each idle worker holds one more.
     max_connections: u64 = 16
@@ -89,21 +89,21 @@ pub fn Pool.new(config: Config) -> Pool fails { bloodmq.StoreError } {
     }
 }
 
-priv fn close_all(move idle: Vec<Idle>) needs { std.sys.Net, std.sys.Poll } {
+priv fn close_all(move idle: Vec<Idle>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     for one in move idle {
         let Idle { client, .. } = move one
         client.close()
     }
 }
 
-priv fn lane_close(move lane: Lane) needs { std.sys.Net, std.sys.Poll } {
+priv fn lane_close(move lane: Lane) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Lane { permits, idle, .. } = move lane
     std.sync.Shared.release(move permits)
     std.sync.Shared.release_mutex_with(move idle, { move rest => close_all(move rest) })
 }
 
 /// Closes every idle connection. No call may be running.
-pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll } {
+pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
     let Pool { calls, waits } = move p
     lane_close(move calls)
     lane_close(move waits)
@@ -113,7 +113,7 @@ priv fn take_idle(lane: Lane) -> Option<Idle> {
     std.sync.Shared.with_mutex(lane.idle, { mut v => v.try_pop() })
 }
 
-priv fn give_back(lane: Lane, move client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn give_back(lane: Lane, move client: redis.Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if client.is_closed() {
         client.close()
         // Whatever cut this connection probably cut the idle ones too.
@@ -128,12 +128,12 @@ priv fn give_back(lane: Lane, move client: redis.Client) needs { std.sys.Net, st
     std.sync.Shared.with(lane.permits, { s => s.release(1) })
 }
 
-priv fn connect(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+priv fn connect(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     try { redis.Client.connect(lane.config)? } catch { e => fail to_store_error(e) }
 }
 
 /// A connection that answered recently, or a new one.
-priv fn live_client(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+priv fn live_client(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     while true {
         let .Some(one) = take_idle(lane) else { break }
         let Idle { client, since_ns } = move one
@@ -145,7 +145,7 @@ priv fn live_client(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns
     connect(lane)?
 }
 
-priv fn take(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+priv fn take(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     let got = std.sync.Shared.with(lane.permits, { s => s.acquire_timeout(1, std.time.millis(lane.acquire_timeout_ms.to_i64())) })
     if !got { fail .Timeout }
     match move (try live_client(lane)) {

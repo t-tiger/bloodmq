@@ -71,5 +71,5 @@ test "a payment is put off, held back, tried again, and made (sim)" {
   ids of their own in a test.
 - Test only what was added, without a worker: look at `Queue.counts` and `Queue.list`.
 - A worker with a high `concurrency` makes virtual time slower. Use 1 unless the test is about that.
-- To test against a real server, provide `bloodmq.redis.Server` with `std.sys.Host` and
+- To test against a real server, provide `bloodmq.redis.Server` with `std.sys.Host`, `tls.Disabled` and
   `std.tasks.PoolTasks`, and give each test a queue with a name of its own.

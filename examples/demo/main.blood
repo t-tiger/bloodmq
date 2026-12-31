@@ -106,6 +106,7 @@ pub fn main() fails { bloodmq.Error, bloodmq.StoreError } {
     let ui = bloodmq.ui.Config { prefix: PREFIX }
     provide {
         std.sys.Host
+        tls.Unaudited
         std.tasks.PoolTasks
         bloodmq.redis.Server(bloodmq.redis.Config { url })
         bloodmq.Zones.System

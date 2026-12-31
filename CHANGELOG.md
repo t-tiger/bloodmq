@@ -5,6 +5,11 @@ This follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## Unreleased
 
+- **Breaking:** bloodmq needs Blood 0.0.28.
+- **Breaking:** `bloodmq.redis.Server` needs a `tls.Tls`, so a program chooses its TLS. Add `tls` to the
+  `deps`, and `tls.Unaudited` before the server in `provide`. That is what `rediss://` used until now.
+  `tls.Disabled` is enough for `redis://`. The grants have changed too: see
+  [Getting started](docs/getting-started.md#1-install).
 - Tests on `bloodmq.sim.Memory` run several times faster. It compiles the Lua scripts when the test is
   built, and keeps one Lua state between calls.
 

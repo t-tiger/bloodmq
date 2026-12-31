@@ -7,7 +7,7 @@ should do.
 
 You need:
 
-- Blood 0.0.26. `asdf install` reads `.tool-versions`, and `blood toolchain install 0.0.26` works too.
+- Blood 0.0.28. `asdf install` reads `.tool-versions`, and `blood toolchain install 0.0.28` works too.
 - Node.js 24, for the tools and for BullMQ, which the tests compare with
 - `redis-server` and `redis-cli`
 - Google Chrome or Chromium, for the dashboard's checks. Set `CHROME` if it is in an unusual place.

@@ -15,7 +15,7 @@ priv fn peer(op: str, q: bloodmq.Queue, fields: str) -> std.json.Value needs { s
 }
 
 test "ADD-01 a peer worker reads what bloodmq added" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()) } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()) } {
         let q = fresh_queue()?
         let options = bloodmq.JobOptions { attempts: 3, backoff: .Exponential { delay_ms: 1_000, jitter: 0.5 }, keep_failed: .Some(.Recent { age_s: 60, count: 5 }) }
         let id = q.add(bloodmq.NewJob { name: "grüße", data: "{\"to\":\"日本\",\"n\":[1,2.5,null]}", options })?.id()
@@ -35,7 +35,7 @@ test "ADD-01 a peer worker reads what bloodmq added" {
 }
 
 test "RUN-01 bloodmq runs what a peer added, and the peer reads the result" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         let q = fresh_queue()?
         let ids = peer("add", q, "\"jobs\":[{\"name\":\"a\",\"data\":[\"ok:{\\\"x\\\":1}\"]},{\"name\":\"b\",\"data\":[\"fail:broken\"],\"opts\":{\"attempts\":2,\"backoff\":{\"type\":\"fixed\",\"delay\":20}}}]")?
         assert ids.encode() == "[\"1\",\"2\"]"
@@ -51,7 +51,7 @@ test "RUN-01 bloodmq runs what a peer added, and the peer reads the result" {
 }
 
 test "RET-06 a peer reads why a job failed" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         let q = fresh_queue()?
         let id = q.add(job("x", ["fail:first", "fail:second"]).with(bloodmq.JobOptions { attempts: 2 }))?.id()
         work_until(q, quick(), 1)?
@@ -103,7 +103,7 @@ test "SCH-03 cron fires at the same instants as the peer, across clock changes" 
 }
 
 test "SCH-04 bloodmq and the peer advance each other's schedulers" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         let q = fresh_queue()?
         // Made by bloodmq, run by the peer, then by bloodmq.
         let _ = q.upsert_schedule(tick("ours", .Every(200)))?
@@ -136,7 +136,7 @@ priv fn repeat_of(q: bloodmq.Queue) -> std.json.Value needs { bloodmq.Store } fa
 }
 
 test "SCH-04 a run made by bloodmq carries the same repeat options as one made by the peer" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), bloodmq.Zones.System } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), bloodmq.Zones.System } {
         let q = fresh_queue()?
         let _ = q.upsert_schedule(bloodmq.Schedule { limit: .Some(5), ..tick("s", .Every(3_600_000)) })?
         let p = fresh_queue()?
@@ -149,7 +149,7 @@ test "SCH-04 a run made by bloodmq carries the same repeat options as one made b
 }
 
 test "FLO-02 bloodmq and the peer run each other's flows" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         let q = fresh_queue()?
         let _ = bloodmq.add_flow(parent(q, [leaf(q, "a", "ok:1", .FailParent), leaf(q, "b", "ok:2", .FailParent)]))?
         let ran = peer("work", q, "\"count\":3,\"script\":{\"a\":{\"result\":10},\"b\":{\"result\":20}}")?
@@ -168,7 +168,7 @@ test "FLO-02 bloodmq and the peer run each other's flows" {
 }
 
 test "QUE-01 the peer counts the same jobs in each state" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         let q = fresh_queue()?
         let _ = q.add(job("good", ["ok:1"]))?
         let _ = q.add(job("bad", ["fail:1"]))?
@@ -190,7 +190,7 @@ test "QUE-01 the peer counts the same jobs in each state" {
 }
 
 test "RUN-06 a job whose worker process was killed runs again" {
-    provide { std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         let q = fresh_queue()?
         let id = q.add(job("victim", ["ok:1"]))?.id()
         let killed = try peer("die", q, "")

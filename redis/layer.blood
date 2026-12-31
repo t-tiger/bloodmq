@@ -3,7 +3,7 @@ namespace bloodmq.redis
 
 /// Connects lazily through a pool that lives as long as the layer. It fails when the server cannot
 /// be reached, or may evict jobs.
-pub layer Server(config: Config): bloodmq.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+pub layer Server(config: Config): bloodmq.Store needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     let pool: Pool = Pool.new(config)?
     defer Pool.close(move pool)
     let _checked: () = check_server(pool, config)?
@@ -68,19 +68,19 @@ priv fn wire(call: bloodmq.Call, by_hash: bool) -> Vec<redis.Arg> {
     }
 }
 
-priv fn send(mut c: redis.Client, args: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn send(mut c: redis.Client, args: [redis.Arg]) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
     c.cmd(args)?
 }
 
 /// Runs a script by hash. `NOSCRIPT` means that it did not run, so sending the source is safe.
-priv fn send_call(mut c: redis.Client, call: bloodmq.Call) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn send_call(mut c: redis.Client, call: bloodmq.Call) -> redis.Value needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
     try { send(mut c, wire(call, true))? } catch {
         redis.Error.Server(e) if e.is_noscript() => send(mut c, wire(call, false))?
         _ => ?
     }
 }
 
-priv fn run_one(p: Pool, call: bloodmq.Call) -> bloodmq.Reply needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+priv fn run_one(p: Pool, call: bloodmq.Call) -> bloodmq.Reply needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     let c = take(p.calls)?
     let answer = try send_call(mut c, call)
     give_back(p.calls, move c)
@@ -91,7 +91,7 @@ priv fn run_one(p: Pool, call: bloodmq.Call) -> bloodmq.Reply needs { std.sys.Ne
 }
 
 /// Loads the scripts of `calls` that the server does not have.
-priv fn load_scripts(mut c: redis.Client, calls: Vec<bloodmq.Call>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn load_scripts(mut c: redis.Client, calls: Vec<bloodmq.Call>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
     let needed: Vec<bloodmq.Script> = []
     for call in calls {
         if call is .Run { script, .. } {
@@ -108,7 +108,7 @@ priv fn load_scripts(mut c: redis.Client, calls: Vec<bloodmq.Call>) needs { std.
     }
 }
 
-priv fn send_batch(mut c: redis.Client, calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { redis.Error } {
+priv fn send_batch(mut c: redis.Client, calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
     load_scripts(mut c, calls)?
     let pipe = redis.Pipeline.new()
     if atomic { pipe.cmd_strs(["MULTI"]) }
@@ -117,7 +117,7 @@ priv fn send_batch(mut c: redis.Client, calls: Vec<bloodmq.Call>, atomic: bool) 
     c.exec_pipeline(move pipe)?
 }
 
-priv fn run_batch(p: Pool, calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+priv fn run_batch(p: Pool, calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     if calls.len() == 0 { return [] }
     let c = take(p.calls)?
     let answer = try send_batch(mut c, calls, atomic)
@@ -144,7 +144,7 @@ priv fn run_batch(p: Pool, calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result
     out
 }
 
-priv fn wait_marker_on(p: Pool, key: str, timeout_ms: u64) -> Option<bloodmq.Marker> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+priv fn wait_marker_on(p: Pool, key: str, timeout_ms: u64) -> Option<bloodmq.Marker> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     // Zero would mean "forever" to Redis.
     let ms = std.num.clamp(timeout_ms, 1, MAX_BLOCK_MS)
     let c = take(p.waits)?
@@ -165,7 +165,7 @@ priv fn wait_marker_on(p: Pool, key: str, timeout_ms: u64) -> Option<bloodmq.Mar
     }
 }
 
-priv fn check_server(p: Pool, config: Config) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { bloodmq.StoreError } {
+priv fn check_server(p: Pool, config: Config) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     if !config.require_noeviction { return }
     let reply = run_one(p, .Command([.Text("CONFIG"), .Text("GET"), .Text("maxmemory-policy")]))?
     if reply is .List(parts) {

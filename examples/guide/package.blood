@@ -8,6 +8,6 @@ Package {
         Dep { name: "bloodmq.outbox", caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "bloodmq.sim", caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
 }

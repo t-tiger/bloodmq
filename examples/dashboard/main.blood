@@ -39,7 +39,7 @@ priv fn settings() -> Settings needs { std.sys.Env } fails { bloodmq.Error } {
 
 pub fn main() fails { bloodmq.Error, bloodmq.StoreError, http.RouteConflict, std.sys.IoError } {
     let s = provide { std.sys.Host } { settings()? }
-    provide { std.sys.Host, bloodmq.redis.Server(bloodmq.redis.Config { url: s.url }), bloodmq.ui.Gate.Everyone(s.access), bloodmq.ui.Dashboard(s.ui) } {
+    provide { std.sys.Host, tls.Unaudited, bloodmq.redis.Server(bloodmq.redis.Config { url: s.url }), bloodmq.ui.Gate.Everyone(s.access), bloodmq.ui.Dashboard(s.ui) } {
         std.sys.Stdio.eprintln("http://127.0.0.1:${s.port}${s.ui.base}")
         http.serve(s.port)?
     }

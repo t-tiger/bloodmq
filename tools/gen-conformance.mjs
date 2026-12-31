@@ -15,7 +15,7 @@ for (const file of readdirSync(dir).filter(f => f.endsWith('_scenarios.blood')).
   if (all !== matched) throw new Error(`${file}: a public scenario has no requirement id`);
 }
 const stores = {
-  redis: 'std.sys.Host, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted',
+  redis: 'std.sys.Host, tls.Disabled, bloodmq.redis.Server(test_config()), std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted',
   sim: 'std.tasks.SimClock, std.sys.Random.Fixed, bloodmq.sim.Memory, std.tasks.Tasks.Deterministic, TokyoOnly, Notebook, JournalObserver, Scripted',
 };
 let stale = false;

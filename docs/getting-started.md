@@ -1,6 +1,6 @@
 # Getting started
 
-You need [Blood](https://github.com/anomalyco/blood) 0.0.26, and Redis or Valkey.
+You need [Blood](https://github.com/anomalyco/blood) 0.0.28, and Redis or Valkey.
 
 ## 1. Install
 
@@ -20,13 +20,13 @@ Package {
         Dep { name: "bloodmq", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "core" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "bloodmq.redis", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "redis" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "bloodmq.sim", source: .Git { url: "https://github.com/t-tiger/bloodmq.git", tag: "v0.1.0", path: "sim" }, caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["bloodmq", "schedule"], caps: [.Clock] }
-        Grant { via: ["bloodmq", "time"], caps: [.Fs] }
-        Grant { via: ["bloodmq.redis", "redis"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["bloodmq.redis", "redis", "tls"], caps: [.Fs] }
-        Grant { via: ["bloodmq.redis", "redis", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["bloodmq", "schedule"], caps: [.Clock] }
+        Grant { source: .Blood, via: ["bloodmq", "time"], caps: [.Fs] }
+        Grant { source: .Blood, via: ["bloodmq.redis", "redis"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { source: .Blood, via: ["bloodmq.redis", "redis", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -81,12 +81,12 @@ fn welcome(q: bloodmq.Queue, user_id: u64) -> bloodmq.Added needs { bloodmq.Stor
 ## 4. Run a worker
 
 `needs` lists what a function uses, and `main` provides it. Here that is the real clock and network,
-a Redis server, and the two layers of this program:
+TLS for a `rediss://` address, a Redis server, and the two layers of this program:
 
 ```blood
 pub fn main() fails { bloodmq.Error, bloodmq.StoreError, std.sys.IoError } {
     let url = provide { std.sys.Host } { std.sys.Env.var("REDIS_URL") } ?? "redis://127.0.0.1:6379/0"
-    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.redis.Server(bloodmq.redis.Config { url }), bloodmq.Zones.System, Print, Mailer } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bloodmq.redis.Server(bloodmq.redis.Config { url }), bloodmq.Zones.System, Print, Mailer } {
         let q = bloodmq.Queue.new("mail")?
         let _ = welcome(q, 7)?
         work(q, bloodmq.WorkerConfig { concurrency: 10 })?

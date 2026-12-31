@@ -20,7 +20,7 @@ priv fn start_server(port: u64) needs { std.sys.Process, std.tasks.Tasks } fails
 }
 
 test "STO-01 a script that the server forgot is loaded again (faults)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         start_server(26381)?
         provide { bloodmq.redis.Server(fault_config(26381)) } {
             let q = fresh_queue()?
@@ -36,7 +36,7 @@ test "STO-01 a script that the server forgot is loaded again (faults)" {
 }
 
 test "STO-02 connections are bounded and shared (faults)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         start_server(26382)?
         provide { bloodmq.redis.Server(bloodmq.redis.Config { max_connections: 3, ..fault_config(26382) }) } {
             let q = fresh_queue()?
@@ -55,7 +55,7 @@ test "STO-02 connections are bounded and shared (faults)" {
 }
 
 test "STO-02 a connection that the server cut is replaced (faults)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         start_server(26383)?
         provide { bloodmq.redis.Server(fault_config(26383)) } {
             let q = fresh_queue()?
@@ -71,7 +71,7 @@ test "STO-02 a connection that the server cut is replaced (faults)" {
 }
 
 test "STO-03 a server that may evict keys is refused (faults)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         start_server(26384)?
         {
             provide { bloodmq.redis.Server(bloodmq.redis.Config { require_noeviction: false, ..fault_config(26384) }) } {
@@ -109,7 +109,7 @@ priv fn wait_through_cuts(q: bloodmq.Queue, finished: u64) needs { bloodmq.Store
 }
 
 test "RUN-09 a worker survives cut connections and loses no job (faults)" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks } {
         start_server(26385)?
         provide { bloodmq.redis.Server(fault_config(26385)), bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
             let q = fresh_queue()?
@@ -139,7 +139,7 @@ test "RUN-09 a worker survives cut connections and loses no job (faults)" {
 }
 
 test "RUN-09 a worker outlives its server and goes on when it returns (faults)" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
+    provide { std.sys.Host, tls.Disabled, std.tasks.PoolTasks, bloodmq.Zones.System, Notebook, JournalObserver, Scripted } {
         start_server(26386)?
         provide { bloodmq.redis.Server(fault_config(26386)) } {
             let q = bloodmq.Queue.new("away")?

@@ -7,5 +7,6 @@ Package {
         Dep { name: "bloodmq", caps: [.Clock, .Fs, .Random, .Scheduler] }
         Dep { name: "bloodmq.redis", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
         Dep { name: "bloodmq.sim", caps: [.Clock, .Fs, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

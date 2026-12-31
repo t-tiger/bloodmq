@@ -33,7 +33,7 @@ layer Site: http.App needs { bloodmq.Store, bloodmq.ui.Gate, std.sys.Clock } {
 
 pub fn main() fails { bloodmq.StoreError, http.RouteConflict, std.sys.IoError } {
     let url = provide { std.sys.Host } { std.sys.Env.var("REDIS_URL") } ?? "redis://127.0.0.1:6379/0"
-    provide { std.sys.Host, bloodmq.redis.Server(bloodmq.redis.Config { url }), StaffOnly, Site } {
+    provide { std.sys.Host, tls.Unaudited, bloodmq.redis.Server(bloodmq.redis.Config { url }), StaffOnly, Site } {
         http.serve(8791)?
     }
 }

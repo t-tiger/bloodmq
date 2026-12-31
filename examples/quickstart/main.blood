@@ -52,7 +52,7 @@ fn work(q: bloodmq.Queue, config: bloodmq.WorkerConfig) needs { bloodmq.Handler,
 
 pub fn main() fails { bloodmq.Error, bloodmq.StoreError, std.sys.IoError } {
     let url = provide { std.sys.Host } { std.sys.Env.var("REDIS_URL") } ?? "redis://127.0.0.1:6379/0"
-    provide { std.sys.Host, std.tasks.PoolTasks, bloodmq.redis.Server(bloodmq.redis.Config { url }), bloodmq.Zones.System, Print, Mailer } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bloodmq.redis.Server(bloodmq.redis.Config { url }), bloodmq.Zones.System, Print, Mailer } {
         let q = bloodmq.Queue.new("mail")?
         let _ = welcome(q, 7)?
         work(q, bloodmq.WorkerConfig { concurrency: 10 })?

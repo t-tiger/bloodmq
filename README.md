@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/t-tiger/bloodmq/actions/workflows/ci.yml"><img src="https://github.com/t-tiger/bloodmq/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-23704f" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Blood-0.0.26-b4371f" alt="Blood 0.0.26">
+  <img src="https://img.shields.io/badge/Blood-0.0.28-b4371f" alt="Blood 0.0.28">
 </p>
 
 <p align="center">

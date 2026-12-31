@@ -32,7 +32,7 @@ try {
   const projects = {
     quickstart: { source: 'quickstart' },
     embedded: { source: 'embedded', deps: deps('docs/dashboard.md') },
-    outbox: { source: 'guide', deps: `${deps('docs/transactions.md')}\n        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }`, grants: '        Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }\n' },
+    outbox: { source: 'guide', deps: `${deps('docs/transactions.md')}\n        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }`, grants: '        Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }\n' },
   };
   await Promise.all(Object.entries(projects).map(async ([name, p]) => {
     const home = join(dir, name);
