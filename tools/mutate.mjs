@@ -43,7 +43,7 @@ const todo = breaks.filter(([id]) => !picked.length || picked.some(p => id.inclu
 const base = mkdtempSync(join(tmpdir(), 'bloodmq-mutate-'));
 let missed = 0;
 
-const test = (cwd, ...tests) => new Promise(done => execFile('blood', ['test', ...tests.flatMap(t => ['-k', t])], { cwd, maxBuffer: 1 << 28 }, (_, out, err) => done(out + err)));
+const test = (cwd, ...tests) => new Promise(done => execFile('blood', ['test', '--db', '.cache/main', ...tests.flatMap(t => ['-k', t])], { cwd, maxBuffer: 1 << 28 }, (_, out, err) => done(out + err)));
 
 const count = (out, name) => Number(new RegExp(`${name}=(\\d+)`).exec(out)?.[1] ?? 0);
 

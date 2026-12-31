@@ -26,7 +26,7 @@ const children = [];
 const start = (cmd, args, env = {}) => { const p = spawn(cmd, args, { cwd: root, stdio: 'ignore', env: { ...process.env, ...env } }); children.push(p); return p; };
 let browser, queue;
 try {
-  execFileSync('blood', ['build', 'bloodmq.demo.main', '-o', join(dir, 'demo')], { cwd: root, stdio: 'inherit' });
+  execFileSync('blood', ['build', '--db', '.cache/main', 'bloodmq.demo.main', '-o', join(dir, 'demo')], { cwd: root, stdio: 'inherit' });
   start('redis-server', ['--port', String(REDIS), '--bind', '127.0.0.1', '--save', '', '--dir', dir]);
   await up(REDIS);
   start(join(dir, 'demo'), [], { REDIS_URL: `redis://127.0.0.1:${REDIS}/0` });

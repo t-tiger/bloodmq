@@ -48,10 +48,12 @@ try {
       writeFileSync(join(home, f), readFileSync(join(from, f), 'utf8').replace(/^namespace .*$/m, 'namespace app'));
     }
     await run(home, 'blood', 'pkg', 'lock');
-    await run(home, 'blood', 'check');
-    const result = await run(home, 'blood', 'test');
+    // Blood's own cache would keep the results of these folders after they are gone.
+    const db = ['--db', join(dir, `db-${name}`)];
+    await run(home, 'blood', 'check', ...db);
+    const result = await run(home, 'blood', 'test', ...db);
     if (!/ passed=[1-9]\d* failed=0 skipped=0 refused=0/.test(result)) throw new Error(result);
-    if (p.source !== 'guide') await run(home, 'blood', 'build', 'app.main', '-o', join(home, 'app'));
+    if (p.source !== 'guide') await run(home, 'blood', 'build', ...db, 'app.main', '-o', join(home, 'app'));
     console.log(`${name}: installed, checked, ${/passed=(\d+)/.exec(result)[1]} tests passed`);
   }));
 } catch (e) {
