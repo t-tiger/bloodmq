@@ -37,26 +37,36 @@ jobs:
       # The package starts a server on 6379, which the tests do not use.
       - run: sudo systemctl stop redis-server
       - run: npm ci --prefix interop
-      # What earlier runs on main downloaded and compiled. It grows with each run, so each week starts from nothing,
-      # and so does the scheduled run. The tests themselves always run.
+      - id: packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: packages-${{ hashFiles('.tool-versions', 'package.lock') }}
+      # Compiled queries and object files from earlier runs on main. Weekly rotation keeps the cache bounded,
+      # while the non-weekly fallback avoids a cold Monday cliff on PRs; scheduled runs start clean.
       - id: week
         run: echo "week=$(date +%G-%V)" >> "$GITHUB_OUTPUT"
-      - if: github.event_name != 'schedule'
+      - id: build-cache
+        if: github.event_name != 'schedule'
         uses: actions/cache/restore@v6
         with:
           path: |
             .cache
-            ~/.cache/blood/v1/pkgs
-          key: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-${{ github.run_id }}
-          restore-keys: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-
+            ~/.cache/blood/objs
+          key: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-${{ hashFiles('workspace.blood', 'package.lock', '**/*.blood') }}
+          restore-keys: |
+            build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-
+            build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-
       - run: node tools/test.mjs --part=${{ matrix.part }}
-      - if: github.event_name == 'push'
+      - if: github.event_name == 'push' && steps.build-cache.outputs.cache-hit != 'true'
+        run: blood cache prune --max-gb 1 || true
+      - if: github.event_name == 'push' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: |
             .cache
-            ~/.cache/blood/v1/pkgs
-          key: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-${{ github.run_id }}
+            ~/.cache/blood/objs
+          key: build-${{ matrix.part }}-${{ hashFiles('.tool-versions') }}-${{ steps.week.outputs.week }}-${{ hashFiles('workspace.blood', 'package.lock', '**/*.blood') }}
 
   install:
     runs-on: ubuntu-latest
@@ -102,4 +112,15 @@ jobs:
           cache-dependency-path: interop/package-lock.json
       - run: sudo apt-get update && sudo apt-get install -y clang lld redis-tools
       - run: npm ci --prefix interop
+      - uses: actions/cache@v6
+        with:
+          path: ~/.cache/blood/v1/pkgs
+          key: packages-${{ hashFiles('.tool-versions', 'package.lock') }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            .cache
+            ~/.cache/blood/objs
+          key: build-real-${{ hashFiles('.tool-versions') }}-${{ hashFiles('workspace.blood', 'package.lock', '**/*.blood') }}
+          restore-keys: build-real-${{ hashFiles('.tool-versions') }}-
       - run: node tools/mutate.mjs

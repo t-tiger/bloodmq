@@ -2,7 +2,7 @@
 // Usage: node tools/ui-test.mjs [TEXT...]   It starts its own Redis server and dashboards.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -316,8 +316,10 @@ let browser;
 let failed = 0;
 try {
   for (const port of [REDIS, WRITE, READ, OUTAGE_REDIS, OUTAGE]) if (await listening(port)) throw new Error(`Port ${port} is in use`);
-  const app = join(dir, 'dashboard');
-  execFileSync('blood', ['build', '--db', '.cache/main', 'bloodmq.dashboard.main', '-o', app], { cwd: root, stdio: ['ignore', 'ignore', 'inherit'] });
+  const cliArgs = process.argv.slice(2);
+  const binArg = cliArgs.find(a => a.startsWith('--bin='));
+  const app = binArg ? binArg.slice('--bin='.length) : join(dir, 'dashboard');
+  if (!existsSync(app)) execFileSync('blood', ['build', '--db', '.cache/main', 'bloodmq.dashboard.main', '-o', app], { cwd: root, stdio: ['ignore', 'ignore', 'inherit'] });
   const store = redis(REDIS);
   outage.start();
   await Promise.all([ready(REDIS, store), ready(OUTAGE_REDIS, outage.child)]);
@@ -329,7 +331,7 @@ try {
   ];
   await Promise.all(apps.map(([port, child]) => ready(port, child)));
   browser = await launch();
-  const wanted = process.argv.slice(2);
+  const wanted = cliArgs.filter(a => !a.startsWith('--bin='));
   const picked = checks.filter(c => !wanted.length || wanted.some(w => c.name.includes(w)));
   await Promise.all(picked.map(async c => {
     const pages = [];

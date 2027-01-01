@@ -8,7 +8,7 @@
 // tests start their own servers, from 26381 on, and the browser checks theirs, from 26390 on.
 // It runs one command for each processor core at a time, or as many as JOBS says.
 import { execFile, spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { constants, cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -100,19 +100,31 @@ try {
     const sims = names.filter(n => n.endsWith('(sim)'));
     const others = names.filter(n => !faults.includes(n) && !sims.includes(n));
     // Each command builds the code for itself, so a few big ones finish sooner than many small ones.
-    const split = (items, n) => Array.from({ length: n }, (_, i) => items.filter((_, j) => j % n === i));
-    const shards = [['redis', others], ['faults', faults], ...split(sims, 3).map((s, i) => [`sim ${i + 1}`, s])].filter(([, s]) => s.length);
+    // Hash-based sharding keeps test-to-shard assignment stable across additions and deletions.
+    const hash = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return h >>> 0; };
+    const split = (items, n) => {
+      const buckets = Array.from({ length: n }, () => []);
+      for (const item of items) buckets[hash(item) % n].push(item);
+      return buckets;
+    };
+    const simShards = process.env.CI ? 3 : Math.min(6, Math.max(3, Math.floor(slots / 2)));
+    const shards = [['redis', others], ['faults', faults], ...split(sims, simShards).map((s, i) => [`sim ${i + 1}`, s])].filter(([, s]) => s.length);
     let passed = 0;
+    const mainDb = join(root, '.cache/main');
     const shard = async ([name, tests]) => {
-      const r = await runInTurn('blood', ['test', '--db', join('.cache', name.replace(' ', '-')), ...tests.flatMap(t => ['-k', t])]);
+      const dbRel = join('.cache', name.replace(' ', '-'));
+      const dbAbs = join(root, dbRel);
+      if (!existsSync(dbAbs) && existsSync(mainDb)) cpSync(mainDb, dbAbs, { recursive: true, mode: constants.COPYFILE_FICLONE });
+      const r = await runInTurn('blood', ['test', '--db', dbRel, ...tests.flatMap(t => ['-k', t])]);
       const n = Number(/passed=(\d+)/.exec(r.out)?.[1] ?? 0);
       passed += n;
       if (n < tests.length) r.ok = false;
       report(`${name}: ${n} of ${tests.length} passed`, r, true);
     };
     let none = false;
+    const dashBin = join(dir, 'dashboard');
     const browser = async () => {
-      const ui = await runInTurn('node', [join('tools', 'ui-test.mjs'), ...wanted]);
+      const ui = await runInTurn('node', [join('tools', 'ui-test.mjs'), `--bin=${dashBin}`, ...wanted]);
       none = / 0 of 0 /.test(` ${ui.out}`);
       if (none) ui.ok = true;
       report(`browser: ${ui.out.trim().split('\n').pop()}`, ui, true);
@@ -120,7 +132,11 @@ try {
     // `blood check` also reads test files, so only a build shows that a program works without them.
     // They share one database, which serves one build at a time.
     const builds = async () => {
-      for (const e of EXAMPLES) report(`build ${e}`, await runInTurn('blood', ['build', ...MAIN, `bloodmq.${e}.main`, '-o', join(dir, e)]), true);
+      for (const e of EXAMPLES) {
+        const out = join(dir, e);
+        if (e === 'dashboard' && existsSync(out)) continue;
+        report(`build ${e}`, await runInTurn('blood', ['build', ...MAIN, `bloodmq.${e}.main`, '-o', out]), true);
+      }
     };
     const install = async () => report('installed in other projects', await runInTurn('node', [join('tools', 'install-test.mjs')], 3), true);
     // Some tests measure how late a job starts, so nothing heavy runs next to those that use real time.
