@@ -90,37 +90,85 @@ priv fn run_one(p: Pool, call: bloodmq.Call) -> bloodmq.Reply needs { std.sys.Ne
     }
 }
 
-/// Loads the scripts of `calls` that the server does not have.
-priv fn load_scripts(mut c: redis.Client, calls: Vec<bloodmq.Call>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
-    let needed: Vec<bloodmq.Script> = []
-    for call in calls {
-        if call is .Run { script, .. } {
-            if !needed.any({ n => n.sha == script.sha }) { needed.push(script.clone()) }
+/// Pipelines `SCRIPT LOAD` for scripts in `calls` that are not yet cached in `p.loaded`.
+priv fn ensure_loaded(p: Pool, mut c: redis.Client, calls: Vec<bloodmq.Call>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
+    let missing: Vec<bloodmq.Script> = []
+    let seen = Map.new<str, bool>()
+    std.sync.Shared.with_mutex(p.loaded, { mut known =>
+        for call in calls {
+            if call is .Run { script, .. } {
+                if !known.contains(script.sha) && !seen.contains(script.sha) {
+                    seen.insert(script.sha.clone(), true)
+                    missing.push(script.clone())
+                }
+            }
         }
-    }
-    if needed.len() == 0 { return }
-    let ask: Vec<redis.Arg> = [.Str("SCRIPT"), .Str("EXISTS")]
-    for n in needed { ask.push(.Str(n.sha.clone())) }
-    let known = c.cmd(ask)?
-    let .Array(flags) = known else { return }
-    for i in 0..flags.len() {
-        if !(flags[i] is .Int(1)) { let _ = c.cmd([.Str("SCRIPT"), .Str("LOAD"), .Str(needed[i].source.clone())])? }
-    }
+    })
+    if missing.len() == 0 { return }
+    let pipe = redis.Pipeline.new()
+    for s in missing { pipe.cmd([.Str("SCRIPT"), .Str("LOAD"), .Str(s.source.clone())]) }
+    let replies = c.exec_pipeline(move pipe)?
+    std.sync.Shared.with_mutex(p.loaded, { mut known =>
+        for i in 0..missing.len() {
+            if i < replies.len() {
+                if replies[i] is .Ok(_) { known.insert(missing[i].sha.clone(), true) }
+            }
+        }
+    })
 }
 
-priv fn send_batch(mut c: redis.Client, calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
-    load_scripts(mut c, calls)?
+priv fn send_atomic_batch(mut c: redis.Client, calls: Vec<bloodmq.Call>) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
+    // Inside MULTI/EXEC, sending the first use of each distinct script as EVAL and later uses as
+    // EVALSHA executes in 1 RTT and stays atomic even right after `SCRIPT FLUSH`.
+    let sent = Map.new<str, bool>()
     let pipe = redis.Pipeline.new()
-    if atomic { pipe.cmd_strs(["MULTI"]) }
-    for call in calls { pipe.cmd(wire(call, true)) }
-    if atomic { pipe.cmd_strs(["EXEC"]) }
+    pipe.cmd_strs(["MULTI"])
+    for call in calls {
+        match call {
+            .Run { script, .. } => {
+                let by_hash = sent.contains(script.sha)
+                if !by_hash { sent.insert(script.sha.clone(), true) }
+                pipe.cmd(wire(call, by_hash))
+            }
+            _ => pipe.cmd(wire(call, true))
+        }
+    }
+    pipe.cmd_strs(["EXEC"])
     c.exec_pipeline(move pipe)?
+}
+
+priv fn send_non_atomic_batch(p: Pool, mut c: redis.Client, calls: Vec<bloodmq.Call>) -> Vec<Result<redis.Value, redis.ServerError>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { redis.Error } {
+    ensure_loaded(p, mut c, calls)?
+    let pipe = redis.Pipeline.new()
+    for call in calls { pipe.cmd(wire(call, true)) }
+    let raw = c.exec_pipeline(move pipe)?
+    // If the server flushed its script cache (`NOSCRIPT`), reload and retry only the unexecuted calls.
+    let retry_idx: Vec<u64> = []
+    let retry_calls: Vec<bloodmq.Call> = []
+    for i in 0..raw.len() {
+        if raw[i] is .Err(e) {
+            if e.is_noscript() {
+                retry_idx.push(i)
+                retry_calls.push(calls[i].clone())
+            }
+        }
+    }
+    if retry_idx.len() == 0 { return raw }
+    std.sync.Shared.with_mutex(p.loaded, { mut known => known = Map.new<str, bool>() })
+    ensure_loaded(p, mut c, retry_calls)?
+    let retry_pipe = redis.Pipeline.new()
+    for call in retry_calls { retry_pipe.cmd(wire(call, true)) }
+    let retried = c.exec_pipeline(move retry_pipe)?
+    for k in 0..retry_idx.len() {
+        if k < retried.len() { raw[retry_idx[k]] = retried[k].clone() }
+    }
+    raw
 }
 
 priv fn run_batch(p: Pool, calls: Vec<bloodmq.Call>, atomic: bool) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { bloodmq.StoreError } {
     if calls.len() == 0 { return [] }
     let c = take(p.calls)?
-    let answer = try send_batch(mut c, calls, atomic)
+    let answer = if atomic { try send_atomic_batch(mut c, calls) } else { try send_non_atomic_batch(p, mut c, calls) }
     give_back(p.calls, move c)
     let raw = match move answer {
         .Ok(v) => move v

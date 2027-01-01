@@ -1,13 +1,21 @@
 /// The part of Redis that the scripts and bloodmq use, in memory.
 namespace bloodmq.sim
 
+priv struct ZsetData {
+    /// Sorted by score, then by member.
+    items: Vec<Scored>
+    /// Member -> score for O(1) ZSCORE and existence checks.
+    scores: Map<str, f64>
+}
+
+priv fn zset_new() -> ZsetData { ZsetData { items: [], scores: Map.new<str, f64>() } }
+
 priv enum Entry {
     Text(str)
     Hash(std.OrderedMap<str, str>)
     List(Vec<str>)
     Set(std.OrderedMap<str, bool>)
-    /// Sorted by score, then by member.
-    Zset(Vec<Scored>)
+    Zset(ZsetData)
     Stream(Vec<StreamItem>)
 }
 
@@ -120,41 +128,74 @@ priv fn db_store(mut db: Db, key: str, move e: Entry) {
         .Hash(h) => h.len() == 0
         .List(l) => l.len() == 0
         .Set(s) => s.len() == 0
-        .Zset(z) => z.len() == 0
+        .Zset(z) => z.items.len() == 0
         _ => false
     }
     if empty { let _ = db_delete(mut db, key) } else { db.entries.insert(key.clone(), move e) }
 }
 
-priv fn take_hash(mut db: Db, key: str) -> std.OrderedMap<str, str> fails { CommandError } {
+/// Checks the entry type before removing it so `WRONGTYPE` never mutates `db`.
+priv fn move_hash(mut db: Db, key: str) -> std.OrderedMap<str, str> fails { CommandError } {
     match db.entries.get_view(key) {
-        .None => std.OrderedMap.new<str, str>()
-        .Some(.Hash(h)) => h.clone()
+        .None => return std.OrderedMap.new<str, str>()
+        .Some(.Hash(_)) => ()
         .Some(_) => fail .Failed(WRONG_TYPE)
     }
-}
-priv fn take_list(mut db: Db, key: str) -> Vec<str> fails { CommandError } {
-    match db.entries.get_view(key) {
-        .None => []
-        .Some(.List(l)) => l.clone()
-        .Some(_) => fail .Failed(WRONG_TYPE)
+    match db.entries.remove(key) {
+        .Some(.Hash(h)) => move h
+        _ => std.OrderedMap.new<str, str>()
     }
 }
-priv fn take_set(mut db: Db, key: str) -> std.OrderedMap<str, bool> fails { CommandError } {
+
+priv fn move_list(mut db: Db, key: str) -> Vec<str> fails { CommandError } {
     match db.entries.get_view(key) {
-        .None => std.OrderedMap.new<str, bool>()
-        .Some(.Set(s)) => s.clone()
+        .None => return []
+        .Some(.List(_)) => ()
         .Some(_) => fail .Failed(WRONG_TYPE)
     }
-}
-priv fn take_zset(mut db: Db, key: str) -> Vec<Scored> fails { CommandError } {
-    match db.entries.get_view(key) {
-        .None => []
-        .Some(.Zset(z)) => z.clone()
-        .Some(_) => fail .Failed(WRONG_TYPE)
+    match db.entries.remove(key) {
+        .Some(.List(l)) => move l
+        _ => []
     }
 }
-priv fn take_text(mut db: Db, key: str) -> Option<str> fails { CommandError } {
+
+priv fn move_set(mut db: Db, key: str) -> std.OrderedMap<str, bool> fails { CommandError } {
+    match db.entries.get_view(key) {
+        .None => return std.OrderedMap.new<str, bool>()
+        .Some(.Set(_)) => ()
+        .Some(_) => fail .Failed(WRONG_TYPE)
+    }
+    match db.entries.remove(key) {
+        .Some(.Set(s)) => move s
+        _ => std.OrderedMap.new<str, bool>()
+    }
+}
+
+priv fn move_zset(mut db: Db, key: str) -> ZsetData fails { CommandError } {
+    match db.entries.get_view(key) {
+        .None => return zset_new()
+        .Some(.Zset(_)) => ()
+        .Some(_) => fail .Failed(WRONG_TYPE)
+    }
+    match db.entries.remove(key) {
+        .Some(.Zset(z)) => move z
+        _ => zset_new()
+    }
+}
+
+priv fn move_stream(mut db: Db, key: str) -> Vec<StreamItem> fails { CommandError } {
+    match db.entries.get_view(key) {
+        .None => return []
+        .Some(.Stream(_)) => ()
+        .Some(_) => fail .Failed(WRONG_TYPE)
+    }
+    match db.entries.remove(key) {
+        .Some(.Stream(s)) => move s
+        _ => []
+    }
+}
+
+priv fn take_text(db: Db, key: str) -> Option<str> fails { CommandError } {
     match db.entries.get_view(key) {
         .None => .None
         .Some(.Text(s)) => .Some(s.clone())
@@ -188,16 +229,28 @@ priv fn put_at<T>(mut v: Vec<T>, i: u64, move x: T) {
     let _: Option<()> = try v.insert(i, move x)
 }
 
-priv fn zset_add(mut z: Vec<Scored>, score: f64, member: str) -> bool {
+/// Lower bound in sorted `(score, member)` order.
+priv fn zset_lower_bound(items: Vec<Scored>, score: f64, member: str) -> u64 {
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if items[mid].score < score || (items[mid].score == score && items[mid].member < member) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn zset_add(mut z: ZsetData, score: f64, member: str) -> bool {
     let fresh = true
-    for i in 0..z.len() {
-        if z[i].member == member { let _ = take_at(mut z, i); fresh = false; break }
+    if z.scores.get_cloned(member) is .Some(old_score) {
+        fresh = false
+        if old_score == score { return false }
+        let idx = zset_lower_bound(z.items, old_score, member)
+        if idx < z.items.len() && z.items[idx].member == member { let _ = take_at(mut z.items, idx) }
     }
-    let at = z.len()
-    for i in 0..z.len() {
-        if z[i].score > score || (z[i].score == score && z[i].member > member) { at = i; break }
-    }
-    put_at(mut z, at, Scored { score, member: member.clone() })
+    let at = zset_lower_bound(z.items, score, member)
+    put_at(mut z.items, at, Scored { score, member: member.clone() })
+    z.scores.insert(member.clone(), score)
     fresh
 }
 
@@ -245,10 +298,10 @@ priv fn db_run(mut db: Db, args: Vec<str>) -> bloodmq.Reply fails { CommandError
             int(n)
         }
         "RENAME" => {
-            let .Some(e) = db.entries.get_cloned(key) else { fail .Failed("ERR no such key") }
-            let _ = db_delete(mut db, key)
+            let .Some(e) = db.entries.remove(key) else { fail .Failed("ERR no such key") }
+            let _ = db.expires.remove(key)
             let _ = db_delete(mut db, args[2])
-            db.entries.insert(args[2].clone(), e)
+            db.entries.insert(args[2].clone(), move e)
             ok()
         }
         "PEXPIRE" => {
@@ -265,7 +318,7 @@ priv fn db_run(mut db: Db, args: Vec<str>) -> bloodmq.Reply fails { CommandError
                 .None => .Int(-1)
             }
         }
-        "GET" => opt_text(take_text(mut db, key)?)
+        "GET" => opt_text(take_text(db, key)?)
         "SET" => {
             if flag_at(args, 3, "NX") is .Some(_) { if db.entries.contains(key) { return .Nil } }
             if flag_at(args, 3, "KEEPTTL") is .None { let _ = db.expires.remove(key) }
@@ -274,31 +327,62 @@ priv fn db_run(mut db: Db, args: Vec<str>) -> bloodmq.Reply fails { CommandError
             ok()
         }
         "INCR" => {
-            let n = num(take_text(mut db, key)? ?? "0")? + 1
+            let n = num(take_text(db, key)? ?? "0")? + 1
             db.entries.insert(key, .Text("$n"))
             .Int(n)
         }
-        "HGET" => opt_text(take_hash(mut db, key)?.get_cloned(args[2]))
-        "HEXISTS" => .Int(if take_hash(mut db, key)?.contains(args[2]) { 1 } else { 0 })
-        "HLEN" => int(take_hash(mut db, key)?.len())
-        "HMGET" => {
-            let h = take_hash(mut db, key)?
-            let out: Vec<bloodmq.Reply> = []
-            for i in 2..args.len() { out.push(opt_text(h.get_cloned(args[i]))) }
-            .List(move out)
+        "HGET" => match db.entries.get_view(key) {
+            .None => .Nil
+            .Some(.Hash(h)) => opt_text(h.get_cloned(args[2]))
+            .Some(_) => fail .Failed(WRONG_TYPE)
         }
-        "HGETALL" => {
-            let h = take_hash(mut db, key)?
-            let out: Vec<bloodmq.Reply> = []
-            for (k, v) in h.entries() {
-                out.push(text(k))
-                out.push(text(v))
+        "HEXISTS" => match db.entries.get_view(key) {
+            .None => .Int(0)
+            .Some(.Hash(h)) => .Int(if h.contains(args[2]) { 1 } else { 0 })
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
+        "HLEN" => match db.entries.get_view(key) {
+            .None => .Int(0)
+            .Some(.Hash(h)) => int(h.len())
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
+        "HKEYS" => match db.entries.get_view(key) {
+            .None => .List([])
+            .Some(.Hash(h)) => {
+                let out: Vec<bloodmq.Reply> = []
+                for k in h.keys() { out.push(text(k)) }
+                .List(move out)
             }
-            .List(move out)
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
+        "HMGET" => match db.entries.get_view(key) {
+            .None => {
+                let out: Vec<bloodmq.Reply> = []
+                for _ in 2..args.len() { out.push(.Nil) }
+                .List(move out)
+            }
+            .Some(.Hash(h)) => {
+                let out: Vec<bloodmq.Reply> = []
+                for i in 2..args.len() { out.push(opt_text(h.get_cloned(args[i]))) }
+                .List(move out)
+            }
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
+        "HGETALL" => match db.entries.get_view(key) {
+            .None => .List([])
+            .Some(.Hash(h)) => {
+                let out: Vec<bloodmq.Reply> = []
+                for (k, v) in h.entries() {
+                    out.push(text(k))
+                    out.push(text(v))
+                }
+                .List(move out)
+            }
+            .Some(_) => fail .Failed(WRONG_TYPE)
         }
         "HSET" | "HMSET" => {
             if args.len() < 4 || args.len() % 2 != 0 { fail .Failed("ERR wrong number of arguments for '$name' command") }
-            let h = take_hash(mut db, key)?
+            let h = move_hash(mut db, key)?
             let fresh: u64 = 0
             let i: u64 = 2
             while i + 1 < args.len() {
@@ -310,78 +394,120 @@ priv fn db_run(mut db: Db, args: Vec<str>) -> bloodmq.Reply fails { CommandError
             if name == "HSET" { int(fresh) } else { ok() }
         }
         "HDEL" => {
-            let h = take_hash(mut db, key)?
+            let h = move_hash(mut db, key)?
             let n: u64 = 0
             for i in 2..args.len() { if h.contains(args[i]) { let _ = h.remove(args[i]); n += 1 } }
             db_store(mut db, key, .Hash(move h))
             int(n)
         }
         "HINCRBY" => {
-            let h = take_hash(mut db, key)?
-            let n = num(h.get_cloned(args[2]) ?? "0")? + num(args[3])?
-            h.insert(args[2].clone(), "$n")
-            db_store(mut db, key, .Hash(move h))
-            .Int(n)
+            let delta = num(args[3])?
+            let h = move_hash(mut db, key)?
+            let parsed = try num(h.get_cloned(args[2]) ?? "0")
+            match parsed {
+                .Ok(cur) => {
+                    let n = cur + delta
+                    h.insert(args[2].clone(), "$n")
+                    db_store(mut db, key, .Hash(move h))
+                    .Int(n)
+                }
+                .Err(e) => {
+                    db_store(mut db, key, .Hash(move h))
+                    fail e
+                }
+            }
         }
-        "LLEN" => int(take_list(mut db, key)?.len())
+        "LLEN" => match db.entries.get_view(key) {
+            .None => .Int(0)
+            .Some(.List(l)) => int(l.len())
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
         "LINDEX" => {
-            let l = take_list(mut db, key)?
-            let (from, to) = span(num(args[2])?, num(args[2])?, l.len())
-            if from == to { .Nil } else { text(l[from]) }
+            let idx = num(args[2])?
+            match db.entries.get_view(key) {
+                .None => .Nil
+                .Some(.List(l)) => {
+                    let (from, to) = span(idx, idx, l.len())
+                    if from == to { .Nil } else { text(l[from]) }
+                }
+                .Some(_) => fail .Failed(WRONG_TYPE)
+            }
         }
         "LRANGE" => {
-            let l = take_list(mut db, key)?
-            let (from, to) = span(num(args[2])?, num(args[3])?, l.len())
-            let out: Vec<bloodmq.Reply> = []
-            for i in from..to { out.push(text(l[i])) }
-            .List(move out)
+            let (a, b) = (num(args[2])?, num(args[3])?)
+            match db.entries.get_view(key) {
+                .None => .List([])
+                .Some(.List(l)) => {
+                    let (from, to) = span(a, b, l.len())
+                    let out: Vec<bloodmq.Reply> = []
+                    for i in from..to { out.push(text(l[i])) }
+                    .List(move out)
+                }
+                .Some(_) => fail .Failed(WRONG_TYPE)
+            }
         }
         "LTRIM" => {
-            let l = take_list(mut db, key)?
-            let (from, to) = span(num(args[2])?, num(args[3])?, l.len())
+            let (a, b) = (num(args[2])?, num(args[3])?)
+            let l = move_list(mut db, key)?
+            let (from, to) = span(a, b, l.len())
             db_store(mut db, key, .List(l[from..to].to_vec()))
             ok()
         }
         "LPUSH" | "RPUSH" => {
-            let l = take_list(mut db, key)?
+            let l = move_list(mut db, key)?
             for i in 2..args.len() { if name == "LPUSH" { put_at(mut l, 0, args[i].clone()) } else { l.push(args[i].clone()) } }
             let n = l.len()
             db_store(mut db, key, .List(move l))
             int(n)
         }
         "LPOP" | "RPOP" => {
-            let l = take_list(mut db, key)?
+            let l = move_list(mut db, key)?
             if l.len() == 0 { return .Nil }
             let got = take_at(mut l, if name == "LPOP" { 0 } else { l.len() - 1 }) ?? ""
             db_store(mut db, key, .List(move l))
             text(got)
         }
         "RPOPLPUSH" => {
-            let from = take_list(mut db, key)?
+            let from = move_list(mut db, key)?
             if from.len() == 0 { return .Nil }
+            // Check destination type before mutating source.
+            match db.entries.get_view(args[2]) {
+                .None | .Some(.List(_)) => ()
+                .Some(_) => {
+                    db_store(mut db, key, .List(move from))
+                    fail .Failed(WRONG_TYPE)
+                }
+            }
             let got = from.pop() ?? ""
             db_store(mut db, key, .List(move from))
-            let to = take_list(mut db, args[2])?
+            let to = move_list(mut db, args[2])?
             put_at(mut to, 0, got.clone())
             db_store(mut db, args[2], .List(move to))
             text(got)
         }
         "LSET" => {
-            let l = take_list(mut db, key)?
-            let (from, to) = span(num(args[2])?, num(args[2])?, l.len())
-            if from == to { fail .Failed("ERR index out of range") }
+            let idx = num(args[2])?
+            let l = move_list(mut db, key)?
+            let (from, to) = span(idx, idx, l.len())
+            if from == to {
+                db_store(mut db, key, .List(move l))
+                fail .Failed("ERR index out of range")
+            }
             l[from] = args[3].clone()
             db_store(mut db, key, .List(move l))
             ok()
         }
-        "LPOS" => {
-            let l = take_list(mut db, key)?
-            for i in 0..l.len() { if l[i] == args[2] { return int(i) } }
-            .Nil
+        "LPOS" => match db.entries.get_view(key) {
+            .None => .Nil
+            .Some(.List(l)) => {
+                for i in 0..l.len() { if l[i] == args[2] { return int(i) } }
+                .Nil
+            }
+            .Some(_) => fail .Failed(WRONG_TYPE)
         }
         "LREM" => {
-            let l = take_list(mut db, key)?
             let want = num(args[2])?
+            let l = move_list(mut db, key)?
             let limit = if want == 0 { l.len() } else { (if want < 0 { -want } else { want }).to_u64() }
             if want < 0 { l.reverse() }
             let kept: Vec<str> = []
@@ -392,87 +518,174 @@ priv fn db_run(mut db: Db, args: Vec<str>) -> bloodmq.Reply fails { CommandError
             int(n)
         }
         "SADD" => {
-            let s = take_set(mut db, key)?
+            let s = move_set(mut db, key)?
             let n: u64 = 0
             for i in 2..args.len() { if !s.contains(args[i]) { s.insert(args[i].clone(), true); n += 1 } }
             db_store(mut db, key, .Set(move s))
             int(n)
         }
         "SREM" => {
-            let s = take_set(mut db, key)?
+            let s = move_set(mut db, key)?
             let n: u64 = 0
             for i in 2..args.len() { if s.contains(args[i]) { let _ = s.remove(args[i]); n += 1 } }
             db_store(mut db, key, .Set(move s))
             int(n)
         }
-        "SCARD" => int(take_set(mut db, key)?.len())
-        "SISMEMBER" => .Int(if take_set(mut db, key)?.contains(args[2]) { 1 } else { 0 })
-        "SMEMBERS" => {
-            let out: Vec<bloodmq.Reply> = []
-            for k in take_set(mut db, key)?.keys() { out.push(text(k)) }
-            .List(move out)
+        "SCARD" => match db.entries.get_view(key) {
+            .None => .Int(0)
+            .Some(.Set(s)) => int(s.len())
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
+        "SISMEMBER" => match db.entries.get_view(key) {
+            .None => .Int(0)
+            .Some(.Set(s)) => .Int(if s.contains(args[2]) { 1 } else { 0 })
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
+        "SMEMBERS" => match db.entries.get_view(key) {
+            .None => .List([])
+            .Some(.Set(s)) => {
+                let out: Vec<bloodmq.Reply> = []
+                for k in s.keys() { out.push(text(k)) }
+                .List(move out)
+            }
+            .Some(_) => fail .Failed(WRONG_TYPE)
         }
         "ZADD" => {
-            let z = take_zset(mut db, key)?
-            let n: u64 = 0
+            let pairs: Vec<(f64, str)> = []
             let i: u64 = 2
             while i + 1 < args.len() {
-                if zset_add(mut z, float(args[i])?, args[i + 1]) { n += 1 }
+                pairs.push((float(args[i])?, args[i + 1].clone()))
                 i += 2
             }
+            let z = move_zset(mut db, key)?
+            let n: u64 = 0
+            for p in pairs { if zset_add(mut z, p.0, p.1) { n += 1 } }
             db_store(mut db, key, .Zset(move z))
             int(n)
         }
         "ZREM" => {
-            let kept: Vec<Scored> = []
+            let z = move_zset(mut db, key)?
             let n: u64 = 0
-            for s in take_zset(mut db, key)? { if flag_member(args, s.member) { n += 1 } else { kept.push(s.clone()) } }
-            db_store(mut db, key, .Zset(move kept))
+            for i in 2..args.len() {
+                if z.scores.remove(args[i]) is .Some(old_score) {
+                    let idx = zset_lower_bound(z.items, old_score, args[i])
+                    if idx < z.items.len() && z.items[idx].member == args[i] { let _ = take_at(mut z.items, idx) }
+                    n += 1
+                }
+            }
+            db_store(mut db, key, .Zset(move z))
             int(n)
         }
-        "ZCARD" => int(take_zset(mut db, key)?.len())
-        "ZSCORE" => {
-            for s in take_zset(mut db, key)? { if s.member == args[2] { return text(score_text(s.score)) } }
-            .Nil
+        "ZCARD" => match db.entries.get_view(key) {
+            .None => .Int(0)
+            .Some(.Zset(z)) => int(z.items.len())
+            .Some(_) => fail .Failed(WRONG_TYPE)
         }
-        "ZCOUNT" => int(between(take_zset(mut db, key)?, bound(args[2])?, bound(args[3])?).len())
+        "ZSCORE" => match db.entries.get_view(key) {
+            .None => .Nil
+            .Some(.Zset(z)) => match z.scores.get_cloned(args[2]) {
+                .Some(s) => text(score_text(s))
+                .None => .Nil
+            }
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
+        "ZCOUNT" => {
+            let (lo, hi) = (bound(args[2])?, bound(args[3])?)
+            match db.entries.get_view(key) {
+                .None => .Int(0)
+                .Some(.Zset(z)) => {
+                    let n: u64 = 0
+                    for s in z.items { if in_range(s.score, lo, hi) { n += 1 } }
+                    int(n)
+                }
+                .Some(_) => fail .Failed(WRONG_TYPE)
+            }
+        }
         "ZRANGE" | "ZREVRANGE" => {
-            let z = take_zset(mut db, key)?
-            if name == "ZREVRANGE" { z.reverse() }
-            let (from, to) = span(num(args[2])?, num(args[3])?, z.len())
-            scored_reply(z[from..to].to_vec(), flag_at(args, 4, "WITHSCORES") is .Some(_))
+            let (a, b) = (num(args[2])?, num(args[3])?)
+            let with_scores = flag_at(args, 4, "WITHSCORES") is .Some(_)
+            match db.entries.get_view(key) {
+                .None => .List([])
+                .Some(.Zset(z)) => {
+                    let len = z.items.len()
+                    let (from, to) = span(a, b, len)
+                    let out: Vec<bloodmq.Reply> = []
+                    for i in from..to {
+                        let idx = if name == "ZREVRANGE" { len - 1 - i } else { i }
+                        out.push(text(z.items[idx].member))
+                        if with_scores { out.push(text(score_text(z.items[idx].score))) }
+                    }
+                    .List(move out)
+                }
+                .Some(_) => fail .Failed(WRONG_TYPE)
+            }
         }
         "ZRANGEBYSCORE" => {
-            let hits = between(take_zset(mut db, key)?, bound(args[2])?, bound(args[3])?)
-            scored_reply(limited(args, hits)?, flag_at(args, 4, "WITHSCORES") is .Some(_))
+            let (lo, hi) = (bound(args[2])?, bound(args[3])?)
+            let with_scores = flag_at(args, 4, "WITHSCORES") is .Some(_)
+            match db.entries.get_view(key) {
+                .None => .List([])
+                .Some(.Zset(z)) => {
+                    let hits: Vec<Scored> = []
+                    for s in z.items { if in_range(s.score, lo, hi) { hits.push(s.clone()) } }
+                    scored_reply(limited(args, hits)?, with_scores)
+                }
+                .Some(_) => fail .Failed(WRONG_TYPE)
+            }
         }
         "ZREVRANGEBYSCORE" => {
-            let hits = between(take_zset(mut db, key)?, bound(args[3])?, bound(args[2])?)
-            hits.reverse()
-            scored_reply(limited(args, hits)?, flag_at(args, 4, "WITHSCORES") is .Some(_))
+            let (lo, hi) = (bound(args[3])?, bound(args[2])?)
+            let with_scores = flag_at(args, 4, "WITHSCORES") is .Some(_)
+            match db.entries.get_view(key) {
+                .None => .List([])
+                .Some(.Zset(z)) => {
+                    let hits: Vec<Scored> = []
+                    for s in z.items { if in_range(s.score, lo, hi) { hits.push(s.clone()) } }
+                    hits.reverse()
+                    scored_reply(limited(args, hits)?, with_scores)
+                }
+                .Some(_) => fail .Failed(WRONG_TYPE)
+            }
         }
         "ZREMRANGEBYSCORE" => {
             let (lo, hi) = (bound(args[2])?, bound(args[3])?)
-            let z = take_zset(mut db, key)?
+            let z = move_zset(mut db, key)?
             let kept: Vec<Scored> = []
-            for s in z { if !in_range(s.score, lo, hi) { kept.push(s.clone()) } }
-            let n = z.len() - kept.len()
-            db_store(mut db, key, .Zset(move kept))
+            let n: u64 = 0
+            for s in z.items {
+                if in_range(s.score, lo, hi) {
+                    let _ = z.scores.remove(s.member)
+                    n += 1
+                } else {
+                    kept.push(s.clone())
+                }
+            }
+            z.items = kept
+            db_store(mut db, key, .Zset(move z))
             int(n)
         }
         "ZREMRANGEBYRANK" => {
-            let z = take_zset(mut db, key)?
-            let (from, to) = span(num(args[2])?, num(args[3])?, z.len())
+            let (a, b) = (num(args[2])?, num(args[3])?)
+            let z = move_zset(mut db, key)?
+            let (from, to) = span(a, b, z.items.len())
             let kept: Vec<Scored> = []
-            for i in 0..z.len() { if i < from || i >= to { kept.push(z[i].clone()) } }
-            db_store(mut db, key, .Zset(move kept))
+            for i in 0..z.items.len() {
+                if i >= from && i < to {
+                    let _ = z.scores.remove(z.items[i].member)
+                } else {
+                    kept.push(z.items[i].clone())
+                }
+            }
+            z.items = kept
+            db_store(mut db, key, .Zset(move z))
             int(to - from)
         }
         "ZPOPMIN" => {
-            let z = take_zset(mut db, key)?
-            if z.len() == 0 { return .List([]) }
-            let first = z[0].clone()
-            db_store(mut db, key, .Zset(z[1..z.len()].to_vec()))
+            let z = move_zset(mut db, key)?
+            if z.items.len() == 0 { return .List([]) }
+            let first = take_at(mut z.items, 0) ?? Scored { score: 0.0, member: "" }
+            let _ = z.scores.remove(first.member)
+            db_store(mut db, key, .Zset(move z))
             scored_reply([first], true)
         }
         "XADD" => {
@@ -485,45 +698,30 @@ priv fn db_run(mut db: Db, args: Vec<str>) -> bloodmq.Reply fails { CommandError
             }
             db.stream_seq += 1
             let id = "${db.now_ms}-${db.stream_seq}"
-            let items = take_stream(mut db, key)?
+            let items = move_stream(mut db, key)?
             items.push(StreamItem { id: id.clone(), fields: args[i + 1..args.len()].to_vec() })
-            db.entries.insert(key, .Stream(trimmed(items, keep)))
+            if keep is .Some(n) {
+                if items.len() > n { items = items[items.len() - n..items.len()].to_vec() }
+            }
+            db.entries.insert(key, .Stream(move items))
             text(id)
         }
         "XTRIM" => {
             let at: u64 = if args[3] == "~" { 4 } else { 3 }
-            let items = take_stream(mut db, key)?
-            if items.len() > 0 { db.entries.insert(key, .Stream(trimmed(items, .Some(num(args[at])?.to_u64())))) }
+            let keep = num(args[at])?.to_u64()
+            let items = move_stream(mut db, key)?
+            if items.len() > 0 {
+                if items.len() > keep { items = items[items.len() - keep..items.len()].to_vec() }
+                db.entries.insert(key, .Stream(move items))
+            }
             .Int(0)
         }
-        "XLEN" => int(take_stream(mut db, key)?.len())
+        "XLEN" => match db.entries.get_view(key) {
+            .None => .Int(0)
+            .Some(.Stream(s)) => int(s.len())
+            .Some(_) => fail .Failed(WRONG_TYPE)
+        }
         _ => fail .Failed("ERR unknown command '$name'")
-    }
-}
-
-priv fn flag_member(args: Vec<str>, member: str) -> bool {
-    for i in 2..args.len() { if args[i] == member { return true } }
-    false
-}
-
-priv fn between(z: Vec<Scored>, lo: Bound, hi: Bound) -> Vec<Scored> {
-    let out: Vec<Scored> = []
-    for s in z { if in_range(s.score, lo, hi) { out.push(s.clone()) } }
-    out
-}
-
-priv fn take_stream(mut db: Db, key: str) -> Vec<StreamItem> fails { CommandError } {
-    match db.entries.get_view(key) {
-        .None => []
-        .Some(.Stream(s)) => s.clone()
-        .Some(_) => fail .Failed(WRONG_TYPE)
-    }
-}
-
-priv fn trimmed(items: Vec<StreamItem>, keep: Option<u64>) -> Vec<StreamItem> {
-    match keep {
-        .Some(n) if items.len() > n => items[items.len() - n..items.len()].to_vec()
-        _ => items.clone()
     }
 }
 

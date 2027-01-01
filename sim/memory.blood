@@ -11,13 +11,16 @@ priv struct Engine {
 }
 
 /// A state is replaced after this many scripts, long before it reaches its limits.
-priv const RUNS_PER_STATE: u64 = 200
+priv const RUNS_PER_STATE: u64 = 2_000
+
+priv const PRELUDE_CHUNK: Option<lua.Chunk> = try { .Some(lua.compile(std.bytes.of_str(PRELUDE))?) } catch { _ => .None }
 
 priv struct Mem {
     db: std.sync.Shared<std.sync.Mutex<Db>>
     /// Held for a whole call, so that calls are atomic.
     gate: std.sync.Shared<std.sync.Mutex<Engine>>
     waiters: std.sync.Shared<std.sync.Mutex<Vec<Waiting>>>
+    waiter_count: std.sync.Shared<std.sync.Atomic<u64>>
     tickets: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
@@ -32,6 +35,7 @@ priv fn mem_new() -> Mem {
         db: std.sync.Shared.new_mutex(db_new())
         gate: std.sync.Shared.new_mutex(Engine { chunks: Map.new<str, lua.Chunk>(), vm: .None, runs: 0 })
         waiters: std.sync.Shared.new_mutex(Vec.new_linear<Waiting>())
+        waiter_count: std.sync.Shared.new_atomic<u64>(0)
         tickets: std.sync.Shared.new_atomic<u64>(0)
     }
 }
@@ -42,8 +46,9 @@ priv fn drop_waiting(move w: Waiting) {
 }
 
 priv fn mem_close(move m: Mem) {
-    let Mem { db, gate, waiters, tickets } = move m
+    let Mem { db, gate, waiters, waiter_count, tickets } = move m
     std.sync.Shared.release_atomic(move tickets)
+    std.sync.Shared.release_atomic(move waiter_count)
     std.sync.Shared.release_mutex(move db)
     std.sync.Shared.release_mutex(move gate)
     std.sync.Shared.release_mutex_with(move waiters, { move v => for w in move v { drop_waiting(move w) } })
@@ -75,11 +80,16 @@ pub layer Memory: bloodmq.Store needs { std.sys.Clock } {
 
 priv fn lua_failed(script: str, e: lua.Error) -> bloodmq.StoreError { .Server("$script: ${e.message}") }
 
-priv fn compile_script(s: bloodmq.Script) -> lua.Chunk fails { lua.Error } { lua.compile(std.bytes.of_str("$PRELUDE\n${s.source}"))? }
+priv fn compile_script(s: bloodmq.Script) -> lua.Chunk fails { lua.Error } { lua.compile(std.bytes.of_str(s.source))? }
 
-priv fn new_state() -> lua.Vm fails { lua.Error } {
+priv fn new_state(db: std.sync.Shared<std.sync.Mutex<Db>>) -> lua.Vm fails { lua.Error } {
     let vm = lua.Vm.new()?
     for f in HOST_FUNCTIONS { vm.register_fn(f)? }
+    let prelude = match PRELUDE_CHUNK {
+        .Some(c) => c
+        .None => lua.compile(std.bytes.of_str(PRELUDE))?
+    }
+    let _ = provide { ScriptHost(db) } { vm.run_with_host(prelude)? }
     vm
 }
 
@@ -93,12 +103,10 @@ priv fn run_call(m: Mem, mut engine: Engine, call: bloodmq.Call) -> bloodmq.Repl
             run_words(m, words)?
         }
         .Run { script, keys, args } => {
-            if !engine.chunks.contains(script.sha) {
-                let chunk = match ready_chunk(script) {
-                    .Some(c) => c
-                    .None => try { compile_script(script)? } catch { e => fail lua_failed(script.name, e) }
-                }
-                engine.chunks.insert(script.sha.clone(), chunk)
+            let pre = ready_chunk(script)
+            if pre is .None && !engine.chunks.contains(script.sha) {
+                let compiled = try { compile_script(script)? } catch { e => fail lua_failed(script.name, e) }
+                engine.chunks.insert(script.sha.clone(), compiled)
             }
             let result = try {
                 // A script that fails leaves no state behind for the next one.
@@ -106,14 +114,19 @@ priv fn run_call(m: Mem, mut engine: Engine, call: bloodmq.Call) -> bloodmq.Repl
                     .Some(v) if engine.runs < RUNS_PER_STATE => v
                     _ => {
                         engine.runs = 0
-                        new_state()?
+                        new_state(m.db)?
                     }
                 }
-                let .Some(chunk) = engine.chunks.get_view(script.sha) else { fail lua.Error.host("lost a compiled script") }
                 vm.set_global("KEYS", list_value(keys.map({ k => lua.Value.from_str(k) })))?
                 vm.set_global("ARGV", list_value(args.map({ a => arg_value(a) })))?
                 let answer = provide { ScriptHost(m.db) } {
-                    vm.run_with_host(chunk)?
+                    match pre {
+                        .Some(chunk) => vm.run_with_host(chunk)?
+                        .None => {
+                            let .Some(chunk) = engine.chunks.get_view(script.sha) else { fail lua.Error.host("lost a compiled script") }
+                            vm.run_with_host(chunk)?
+                        }
+                    }
                 }
                 engine.runs += 1
                 engine.vm = .Some(vm)
@@ -154,6 +167,7 @@ priv fn list_value(items: Vec<lua.Value>) -> lua.Value {
 
 /// Wakes every task whose marker is there.
 priv fn wake(m: Mem) {
+    if std.sync.Shared.with(m.waiter_count, { c => c.load(.Relaxed) }) == 0 { return }
     std.sync.Shared.with_mutex(m.waiters, { mut v =>
         for i in 0..v.len() {
             let key = v[i].key.clone()
@@ -179,6 +193,7 @@ priv fn wait_marker_in(m: Mem, key: str, timeout_ms: u64) -> Option<bloodmq.Mark
         let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
         let ticket = std.sync.Shared.with(m.tickets, { t => t.fetch_add(1, .Relaxed) })
         let slot = Waiting { key: key.clone(), ticket, flag: flag.share() }
+        std.sync.Shared.with(m.waiter_count, { c => let _ = c.fetch_add(1, .Relaxed) })
         std.sync.Shared.with_mutex(m.waiters, { mut v => v.push_linear(move slot) })
         // The flag is up before this look, so a marker that arrives now cannot be missed.
         let got = std.sync.Shared.with_mutex(m.gate, { mut _e => try take_marker(m, key) })
@@ -186,6 +201,7 @@ priv fn wait_marker_in(m: Mem, key: str, timeout_ms: u64) -> Option<bloodmq.Mark
         let done = !(got is .Ok(.None)) || now >= until || std.tasks.scope_cancelled()
         let woken = if done { false } else { std.sync.Shared.with(flag, { f => f.wait_cancel(.Some(until - now)) }) }
         leave(m, ticket)
+        std.sync.Shared.with(m.waiter_count, { c => let _ = c.fetch_sub(1, .Relaxed) })
         std.sync.Shared.release_with(move flag, { move f => std.sync.WaitFlag.close(move f) })
         if done || !woken { return got? }
     }

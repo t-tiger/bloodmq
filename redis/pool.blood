@@ -40,6 +40,8 @@ priv struct Lane {
 pub struct Pool {
     priv calls: Lane
     priv waits: Lane
+    /// Script SHAs known to be loaded on the server for non-atomic `EVALSHA` batches.
+    priv loaded: std.sync.Shared<std.sync.Mutex<Map<str, bool>>>
 }
 
 /// A server that is starting, busy or changing roles refuses calls that would work a moment later.
@@ -86,6 +88,7 @@ pub fn Pool.new(config: Config) -> Pool fails { bloodmq.StoreError } {
     Pool {
         calls: lane_new(move calls, config.max_connections, config.acquire_timeout_ms)
         waits: lane_new(move waits, MAX_WAITING_CONNECTIONS, config.acquire_timeout_ms)
+        loaded: std.sync.Shared.new_mutex(Map.new<str, bool>())
     }
 }
 
@@ -104,7 +107,8 @@ priv fn lane_close(move lane: Lane) needs { std.sys.Net, std.sys.Poll, tls.Tls }
 
 /// Closes every idle connection. No call may be running.
 pub fn Pool.close(move p: Pool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
-    let Pool { calls, waits } = move p
+    let Pool { calls, waits, loaded } = move p
+    std.sync.Shared.release_mutex(move loaded)
     lane_close(move calls)
     lane_close(move waits)
 }
@@ -141,6 +145,13 @@ priv fn live_client(lane: Lane) -> redis.Client needs { std.sys.Net, std.sys.Dns
         let pong = try client.ping()
         if pong is .Ok(_) { return move client }
         client.close()
+        // Remaining idle connections sit deeper in the LIFO stack (idle even longer); discard them
+        // instead of probing each dead socket sequentially.
+        while take_idle(lane) is .Some(older) {
+            let Idle { client: other, .. } = move older
+            other.close()
+        }
+        break
     }
     connect(lane)?
 }

@@ -30,6 +30,11 @@ test "STO-01 a script that the server forgot is loaded again (faults)" {
             let _ = admin(["SCRIPT", "FLUSH"])?
             assert q.add_all([mail(), mail()])? == [bloodmq.Added.Created("3"), .Created("4")]
             assert q.counts()?.waiting == 4
+            // Non-atomic batches cache loaded SHAs and must also recover after SCRIPT FLUSH.
+            let _ = admin(["SCRIPT", "FLUSH"])?
+            let counts_args: Vec<bloodmq.Arg> = [.Text("wait")]
+            let batched = bloodmq.Store.batch([.Run { script: bloodmq.Script.get_counts(), keys: [q.key("")], args: counts_args }], false)?
+            assert batched.len() == 1 && batched[0] is .Ok(_)
         }
         stop_server(26381)
     }

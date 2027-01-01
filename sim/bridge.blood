@@ -106,11 +106,13 @@ priv fn lua_to_json(v: lua.Value) -> std.json.Value {
         .Num(n) => if n == std.f64.floor(n) && std.f64.max(n, -n) < 9.0e15 { std.json.Value.from_i64(n.to_i64()) } else { std.json.Value.from_f64(n) }
         .Str(b) => .Str { value: std.text.from_utf8_slice(b) ?? "" }
         .Table(entries) => {
-            let items = list_of(v)
-            if items.len() > 0 && items.len() == entries.len() {
-                let list = std.buf.filled<std.json.Value>(items.len(), .Null)
-                for i in 0..items.len() { list[i] = lua_to_json(items[i]) }
-                return .List { items: move list }
+            if entries.len() > 0 && entries[0].key is .Num(_) {
+                let items = list_of(v)
+                if items.len() == entries.len() {
+                    let list = std.buf.filled<std.json.Value>(items.len(), .Null)
+                    for i in 0..items.len() { list[i] = lua_to_json(items[i]) }
+                    return .List { items: move list }
+                }
             }
             let o = std.json.object()
             for e in entries {

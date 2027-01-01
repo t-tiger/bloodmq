@@ -58,6 +58,16 @@ priv fn commit_decides(q: bloodmq.Queue) needs { bloodmq.Store, sql.Db, std.sys.
     assert must_get(q, id)?.data == "[\"ok:1\"]"
     assert recorded()? == 0
     assert bloodmq.outbox.relay(10)? == 0
+    // Interleaved queues in one batch keep per-queue order.
+    let q2 = bloodmq.Queue.new("${q.name()}-second")?
+    let a1 = place_order(q, "a1", true)?
+    let b1 = place_order(q2, "b1", true)?
+    let a2 = place_order(q, "a2", true)?
+    let b2 = place_order(q2, "b2", true)?
+    assert bloodmq.outbox.relay(10)? == 4
+    assert q.ids(.Waiting, 0, 9)? == [id.clone(), a1, a2]
+    assert q2.ids(.Waiting, 0, 9)? == [b1, b2]
+    assert recorded()? == 0
 }
 
 priv fn survives_crashes(q: bloodmq.Queue) needs { bloodmq.Store, sql.Db, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { bloodmq.Error, sql.Error } {
