@@ -128,9 +128,40 @@ priv struct Shop {
 /// The answer to a request for a job.
 priv enum Fetched {
     Next(Job)
-    /// The queue is limited for `limited_ms`, or the next delayed job is due at `due_ms`. Zero means
-    /// that this is not so.
+    /// The store answered that no job is ready. `limited_ms` is non-zero when the queue is
+    /// rate-limited, and `due_ms` is non-zero when the next delayed job is due at that time.
     Nothing { limited_ms: u64, due_ms: u64 }
+    /// No next job was requested (or the outcome could not be written); ask the store again.
+    AskAgain
+}
+
+/// Precomputed per-slot values that stay constant for the life of a worker slot.
+priv struct SlotCtx {
+    token: str
+    base_key: str
+    fetch_keys: Vec<str>
+    packed_fetch_opts: Vec<u8>
+}
+
+/// Per-slot caches for parsed cron patterns and loaded time zones (no locking needed).
+priv struct ScheduleCache {
+    zones: Map<str, (u64, time.TimeZone)>
+    crons: Map<str, Cron>
+}
+
+priv fn schedule_cache_new() -> ScheduleCache {
+    ScheduleCache { zones: Map.new<str, (u64, time.TimeZone)>(), crons: Map.new<str, Cron>() }
+}
+
+priv fn slot_ctx_new(shop: Shop, slot: u64) -> SlotCtx fails { Error } {
+    let token = token_of(shop, slot)
+    let packed = pack(fetch_options(shop, token).finish())?
+    SlotCtx {
+        token
+        base_key: shop.q.key("")
+        fetch_keys: keys_of(shop.q, ["wait", "active", "prioritized", "events", "stalled", "limiter", "delayed", "paused", "meta", "pc", "marker"])
+        packed_fetch_opts: packed
+    }
 }
 
 /// `std.tasks.for_n_unordered` runs no more than this at once, whatever it is asked for.
@@ -173,10 +204,9 @@ priv fn read_fetched(r: Reply) -> Fetched {
     .Nothing { limited_ms: count_at(parts, 2), due_ms: count_at(parts, 3) }
 }
 
-priv fn fetch(shop: Shop, token: str) -> Fetched needs { Store, std.sys.Clock } fails { Error } {
-    let keys = keys_of(shop.q, ["wait", "active", "prioritized", "events", "stalled", "limiter", "delayed", "paused", "meta", "pc", "marker"])
-    let args: Vec<Arg> = [.Text(shop.q.key("")), .Int(now_ms().to_i64()), .Bytes(pack(fetch_options(shop, token).finish())?)]
-    read_fetched(call_store(.Run { script: Script.move_to_active(), keys, args })?)
+priv fn fetch(ctx: SlotCtx) -> Fetched needs { Store, std.sys.Clock } fails { Error } {
+    let args: Vec<Arg> = [.Text(ctx.base_key.clone()), .Int(now_ms().to_i64()), .Bytes(ctx.packed_fetch_opts.clone())]
+    read_fetched(call_store(.Run { script: Script.move_to_active(), keys: ctx.fetch_keys.clone(), args })?)
 }
 
 /// Field names and values, as the scripts take them.
@@ -191,8 +221,12 @@ priv fn failure_fields(job: Job, reason: str) -> Vec<u8> fails { Error } {
 }
 
 priv fn finish(shop: Shop, job: Job, token: str, target: str, value: str, fetch_next: bool) -> Fetched needs { Store, std.sys.Clock } fails { Error } {
-    let q = shop.q
     let own = std.json.Value.parse(job.options) ?? .Null
+    finish_with_own(shop, job, token, own, target, value, fetch_next)?
+}
+
+priv fn finish_with_own(shop: Shop, job: Job, token: str, own: std.json.Value, target: str, value: str, fetch_next: bool) -> Fetched needs { Store, std.sys.Clock } fails { Error } {
+    let q = shop.q
     let completed = target == "completed"
     let keep = if completed { keep_for_script(own.get_view("removeOnComplete"), shop.config.keep_completed) } else { keep_for_script(own.get_view("removeOnFail"), shop.config.keep_failed) }
     let o = fetch_options(shop, token)
@@ -215,24 +249,25 @@ priv fn finish(shop: Shop, job: Job, token: str, target: str, value: str, fetch_
         .Bytes(pack(o.finish())?)
         if completed { .Text("") } else { .Bytes(failure_fields(job, value)?) }
     ]
-    settled(call_store(.Run { script: Script.move_to_finished(), keys, args })?)?
+    settled(call_store(.Run { script: Script.move_to_finished(), keys, args })?, fetch_next)?
 }
 
-priv fn settled(r: Reply) -> Fetched fails { Error } {
+priv fn settled(r: Reply, fetch_next: bool) -> Fetched fails { Error } {
     if r is .Int(n) { if n < 0 { fail error_of_code(n) } }
+    if !fetch_next { return .AskAgain }
     read_fetched(r)
 }
 
 priv fn attempts_of(options: std.json.Value) -> u64 { options.get_view("attempts").and_then({ move v => v.as_u64() }) ?? 1 }
 
-priv fn put_off(shop: Shop, job: Job, token: str, wait_ms: u64, reason: Option<str>, fetch_next: bool) -> Fetched needs { Store, std.sys.Clock } fails { Error } {
+priv fn put_off(shop: Shop, ctx: SlotCtx, job: Job, wait_ms: u64, reason: Option<str>, fetch_next: bool) -> Fetched needs { Store, std.sys.Clock } fails { Error } {
     let q = shop.q
     let keys = keys_of(q, ["marker", "active", "prioritized", "delayed", job.id.clone(), "events", "meta", "stalled", "wait", "limiter", "pc"])
     let args: Vec<Arg> = [
-        .Text(q.key(""))
+        .Text(ctx.base_key.clone())
         .Int(now_ms().to_i64())
         .Text(job.id.clone())
-        .Text(token.clone())
+        .Text(ctx.token.clone())
         .Int(wait_ms.to_i64())
         .Text(if reason is .None { "1" } else { "0" })
         match reason {
@@ -240,15 +275,19 @@ priv fn put_off(shop: Shop, job: Job, token: str, wait_ms: u64, reason: Option<s
             .None => .Text("")
         }
         .Text(if fetch_next { "1" } else { "0" })
-        .Bytes(pack(fetch_options(shop, token).finish())?)
+        .Bytes(ctx.packed_fetch_opts.clone())
     ]
-    settled(call_store(.Run { script: Script.move_to_delayed(), keys, args })?)?
+    let r = call_store(.Run { script: Script.move_to_delayed(), keys, args })?
+    if r is .Int(n) { if n < 0 { fail error_of_code(n) } }
+    // `moveToDelayed` returns `0` (not the limiter TTL) when no next job was found; if a limiter is
+    // configured, ask once so we learn any active rate-limit window.
+    if !fetch_next || (r is .Int(0) && shop.config.limiter is .Some(_)) { return .AskAgain }
+    read_fetched(r)
 }
 
 /// Puts a failed job straight back into the queue.
-priv fn requeue(shop: Shop, job: Job, token: str, reason: str) needs { Store, std.sys.Clock } fails { Error } {
+priv fn requeue(shop: Shop, job: Job, token: str, own: std.json.Value, reason: str) needs { Store, std.sys.Clock } fails { Error } {
     let q = shop.q
-    let own = std.json.Value.parse(job.options) ?? .Null
     let lifo = own.get_view("lifo").and_then({ move v => v.as_bool() }) ?? false
     let keys = keys_of(q, ["active", "wait", "paused", job.id.clone(), "meta", "events", "delayed", "prioritized", "pc", "marker", "stalled"])
     let args: Vec<Arg> = [
@@ -277,8 +316,9 @@ priv fn random_unit() -> f64 needs { std.sys.Random } {
 }
 
 /// Writes an outcome and says what happened. With `fetch_next` it also takes the next job.
-priv fn settle(shop: Shop, job: Job, token: str, outcome: Outcome, run_ms: u64, fetch_next: bool) -> (Fetched, Event) needs { Store, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn settle(shop: Shop, ctx: SlotCtx, job: Job, outcome: Outcome, run_ms: u64, fetch_next: bool) -> (Fetched, Event) needs { Store, std.sys.Clock, std.sys.Random } fails { Error } {
     let queue = shop.q.name()
+    let token = ctx.token.clone()
     let (id, name) = (job.id.clone(), job.name.clone())
     match outcome {
         .Complete(result) => (finish(shop, job, token, "completed", result, fetch_next)?, .Completed { queue, id, name, run_ms })
@@ -286,24 +326,27 @@ priv fn settle(shop: Shop, job: Job, token: str, outcome: Outcome, run_ms: u64, 
             let own = std.json.Value.parse(job.options) ?? .Null
             let failures = job.attempts_made + 1
             if failures >= attempts_of(own) {
-                return (finish(shop, job, token, "failed", reason, fetch_next)?, .Failed { queue, id, name, reason: reason.clone() })
+                return (finish_with_own(shop, job, token, own, "failed", reason, fetch_next)?, .Failed { queue, id, name, reason: reason.clone() })
             }
             let backoff = match own.get_view("backoff") {
                 .Some(v) => backoff_of(v)
                 .None => Backoff.None
             }
             let wait_ms = backoff.wait_ms(failures, random_unit())
-            let next = if wait_ms > 0 { put_off(shop, job, token, wait_ms, .Some(reason.clone()), fetch_next)? } else {
-                requeue(shop, job, token, reason)?
-                Fetched.Nothing { limited_ms: 0, due_ms: 0 }
+            let next = if wait_ms > 0 { put_off(shop, ctx, job, wait_ms, .Some(reason.clone()), fetch_next)? } else {
+                requeue(shop, job, token, own, reason)?
+                Fetched.AskAgain
             }
             (next, .Retrying { queue, id, name, reason: reason.clone(), wait_ms })
         }
         .FailPermanently(reason) => (finish(shop, job, token, "failed", reason, fetch_next)?, .Failed { queue, id, name, reason: reason.clone() })
-        .Delay(ms) => (put_off(shop, job, token, ms, .None, fetch_next)?, .Returned { queue, id, name })
+        .Delay(ms) => (put_off(shop, ctx, job, ms, .None, fetch_next)?, .Returned { queue, id, name })
         .RateLimit(ms) => {
             let _ = call_store(command(["SET", shop.q.key("limiter"), "9007199254740991", "PX", "${std.num.max(ms, 1)}"]))?
             release(shop, job, token)?
+            // Prioritized jobs do not add a marker in `moveJobFromActiveToWait`, so wake any
+            // listening slot to observe the limiter window.
+            if job.priority > 0 { let _ = call_store(command(["ZADD", shop.q.key("marker"), "0", "0"]))? }
             (.Nothing { limited_ms: ms, due_ms: 0 }, .Returned { queue, id, name })
         }
     }
@@ -365,8 +408,8 @@ priv fn run_handler(shop: Shop, slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>
 }
 
 /// Runs one job to the end, and returns the job that came with the answer, if any.
-priv fn process(shop: Shop, slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>>, slot: u64, job: Job, stop: std.tasks.CancelSource) -> Fetched needs { Handler, Observer, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let (queue, token) = (shop.q.name(), token_of(shop, slot))
+priv fn process(shop: Shop, slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>>, slot: u64, ctx: SlotCtx, job: Job, stop: std.tasks.CancelSource) -> Fetched needs { Handler, Observer, Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let queue = shop.q.name()
     let started = std.sys.Clock.now()
     let (outcome, why) = if job.deferred_failure is .Some(reason) { (Outcome.FailPermanently(reason.clone()), Interrupt.None) } else {
         Observer.observe(.Started { queue: queue.clone(), id: job.id.clone(), name: job.name.clone(), attempt: job.attempts_made + 1 })
@@ -381,7 +424,7 @@ priv fn process(shop: Shop, slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>>, s
             .Complete(_) | .FailPermanently(_) => outcome
             _ => .Fail("the job ran longer than its limit")
         })
-        .LockLost => { Observer.observe(lost); return .Nothing { limited_ms: 0, due_ms: 0 } }
+        .LockLost => { Observer.observe(lost); return .AskAgain }
         .Stopping => match outcome {
             .Complete(_) | .FailPermanently(_) => .Some(outcome)
             _ => .None
@@ -389,7 +432,7 @@ priv fn process(shop: Shop, slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>>, s
     }
     let tries: u64 = 0
     while true {
-        let answer = try write_outcome(shop, job, token, decided, run_ms, !stop.is_cancelled())
+        let answer = try write_outcome(shop, ctx, job, decided, run_ms, !stop.is_cancelled())
         match answer {
             .Ok((next, event)) => {
                 Observer.observe(event)
@@ -413,15 +456,15 @@ priv fn process(shop: Shop, slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>>, s
             }
         }
     }
-    .Nothing { limited_ms: 0, due_ms: 0 }
+    .AskAgain
 }
 
-priv fn write_outcome(shop: Shop, job: Job, token: str, decided: Option<Outcome>, run_ms: u64, fetch_next: bool) -> (Fetched, Event) needs { Store, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn write_outcome(shop: Shop, ctx: SlotCtx, job: Job, decided: Option<Outcome>, run_ms: u64, fetch_next: bool) -> (Fetched, Event) needs { Store, std.sys.Clock, std.sys.Random } fails { Error } {
     match decided {
-        .Some(outcome) => settle(shop, job, token, outcome, run_ms, fetch_next)?
+        .Some(outcome) => settle(shop, ctx, job, outcome, run_ms, fetch_next)?
         .None => {
-            release(shop, job, token)?
-            (.Nothing { limited_ms: 0, due_ms: 0 }, .Returned { queue: shop.q.name(), id: job.id.clone(), name: job.name.clone() })
+            release(shop, job, ctx.token)?
+            (.AskAgain, .Returned { queue: shop.q.name(), id: job.id.clone(), name: job.name.clone() })
         }
     }
 }
@@ -432,21 +475,35 @@ priv fn pause_before_retry(tries: u64) needs { std.tasks.Tasks } {
     let _ = try std.tasks.sleep(std.time.millis(retry_wait_ms(tries).to_i64()))
 }
 
-/// Waits for a sign that there may be a job. One slot at a time listens for the marker, and passes the
-/// turn on when it returns: the script that hands out a job puts the marker back while there are more.
-priv fn wait_for_work(shop: Shop, turn: std.sync.Channel<bool>, stopped: std.sync.WaitFlag, limited_ms: u64, due_ms: u64) needs { Store, std.sys.Clock, std.tasks.Tasks } fails { Error } {
+/// Waits for a sign that there may be a job. One slot at a time holds `turn` to listen for the
+/// marker or wait out a rate limit, keeping it across empty probes so other idle slots stay asleep.
+/// When a fetch returns a job, the holder passes `turn` on: the script puts the marker back while
+/// there are more.
+priv fn wait_for_work(shop: Shop, turn: std.sync.Channel<bool>, stopped: std.sync.WaitFlag, holding: bool, limited_ms: u64, due_ms: u64) -> (bool, Option<Error>) needs { Store, std.sys.Clock, std.tasks.Tasks } {
     if limited_ms > 0 {
-        let _ = stopped.wait_timeout(std.num.min(limited_ms, MAX_LIMITED_WAIT_MS) * NS)
-        return
+        let until = now_ms() + std.num.min(limited_ms, MAX_LIMITED_WAIT_MS)
+        let has = holding
+        if !has {
+            if !((try turn.recv()) is .Ok(_)) { return (false, .None) }
+            has = true
+        }
+        let now = now_ms()
+        if until > now { let _ = stopped.wait_timeout((until - now) * NS) }
+        return (has, .None)
     }
     let now = now_ms()
-    if due_ms > 0 && due_ms <= now { return }
-    // A slot that knows of a delayed job does not wait for its turn past that time.
-    let turn_ms = if due_ms > 0 { due_ms - now } else { shop.config.idle_wait_ms }
-    if !(turn.recv_timeout(turn_ms * NS) is .Ok(_)) { return }
-    let heard = try listen(shop, stopped, due_ms)
-    let _ = turn.try_send(true)
-    if heard is .Err(e) { fail e }
+    if due_ms > 0 && due_ms <= now { return (holding, .None) }
+    let has = holding
+    if !has {
+        // Only a slot that knows of a delayed job wakes on a timeout without holding `turn`.
+        let got = if due_ms > 0 { turn.recv_timeout((due_ms - now) * NS) is .Ok(_) } else { (try turn.recv()) is .Ok(_) }
+        if !got { return (false, .None) }
+        has = true
+    }
+    match try listen(shop, stopped, due_ms) {
+        .Ok(_) => (has, .None)
+        .Err(e) => (has, .Some(e))
+    }
 }
 
 priv fn listen(shop: Shop, stopped: std.sync.WaitFlag, due_ms: u64) needs { Store, std.sys.Clock, std.tasks.Tasks } fails { Error } {
@@ -474,28 +531,44 @@ priv fn listen(shop: Shop, stopped: std.sync.WaitFlag, due_ms: u64) needs { Stor
 }
 
 priv fn slot_loop(shop: Shop, slots: std.sync.Shared<std.sync.Mutex<Vec<Slot>>>, slot: u64, turn: std.sync.Channel<bool>, stop: std.tasks.CancelSource, stopped: std.sync.WaitFlag) needs { Handler, Observer, Store, Zones, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let token = token_of(shop, slot)
-    let carried: Option<Job> = .None
+    let ctx = match try slot_ctx_new(shop, slot) {
+        .Ok(c) => c
+        .Err(e) => { Observer.observe(.StoreFailed { queue: shop.q.name(), error: e }); return }
+    }
+    let cache = schedule_cache_new()
+    let carried: Fetched = .AskAgain
+    let holding_turn = false
     let tries: u64 = 0
     // A job that came with an answer is locked, so it runs even when a stop came with it.
-    while !stop.is_cancelled() || carried is .Some(_) {
-        let step: Result<Fetched, Error> = if carried is .Some(job) { .Ok(.Next(job.clone())) } else { try fetch(shop, token) }
-        carried = .None
+    while !stop.is_cancelled() || carried is .Next(_) {
+        let step: Result<Fetched, Error> = match carried {
+            .Next(job) => .Ok(.Next(job.clone()))
+            .Nothing { limited_ms, due_ms } => .Ok(.Nothing { limited_ms, due_ms })
+            .AskAgain => try fetch(ctx)
+        }
+        carried = .AskAgain
         let next = match step {
             .Ok(.Next(job)) => {
+                if holding_turn {
+                    holding_turn = false
+                    let _ = turn.try_send(true)
+                }
                 tries = 0
-                schedule_next(shop, job)
-                process(shop, slots, slot, job, stop)
+                schedule_next(shop, mut cache, job)
+                process(shop, slots, slot, ctx, job, stop)
             }
             .Ok(.Nothing { limited_ms, due_ms }) => {
-                let waited = try wait_for_work(shop, turn, stopped, limited_ms, due_ms)
-                if waited is .Err(e) { back_off(shop, stop, e, tries); tries += 1 } else { tries = 0 }
+                let (now_holding, waited_err) = wait_for_work(shop, turn, stopped, holding_turn, limited_ms, due_ms)
+                holding_turn = now_holding
+                if waited_err is .Some(e) { back_off(shop, stop, e, tries); tries += 1 } else { tries = 0 }
                 continue
             }
+            .Ok(.AskAgain) => continue
             .Err(e) => { back_off(shop, stop, e, tries); tries += 1; continue }
         }
-        if next is .Next(job) { carried = .Some(job) }
+        carried = next
     }
+    if holding_turn { let _ = turn.try_send(true) }
 }
 
 priv fn back_off(shop: Shop, stop: std.tasks.CancelSource, e: Error, tries: u64) needs { Observer, std.tasks.Tasks } {

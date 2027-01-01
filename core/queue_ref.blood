@@ -5,6 +5,7 @@ namespace bloodmq
 pub struct Queue {
     priv prefix_: str
     priv name_: str
+    priv base_: str
     priv max_payload_bytes: u64 = DEFAULT_MAX_PAYLOAD_BYTES
 }
 
@@ -18,7 +19,7 @@ pub fn Queue.with_prefix(prefix: str, name: str) -> Queue fails { Error } {
     if name.len() == 0 { fail .Invalid("a queue name must not be empty") }
     if name.contains(":") { fail .Invalid("a queue name must not contain ':'") }
     if prefix.len() == 0 { fail .Invalid("a prefix must not be empty") }
-    Queue { prefix_: prefix.clone(), name_: name.clone() }
+    Queue { prefix_: prefix.clone(), name_: name.clone(), base_: "$prefix:$name:" }
 }
 
 /// The same queue, accepting payloads of up to `bytes`.
@@ -31,7 +32,7 @@ pub fn Queue.prefix(q: Queue) -> str { q.prefix_.clone() }
 pub fn Queue.qualified(q: Queue) -> str { "${q.prefix_}:${q.name_}" }
 
 /// The Redis key of one part of the queue, or of a job when `part` is its id.
-pub fn Queue.key(q: Queue, part: str) -> str { "${q.prefix_}:${q.name_}:$part" }
+pub fn Queue.key(q: Queue, part: str) -> str { "${q.base_}$part" }
 
 priv fn keys_of(q: Queue, parts: [str]) -> Vec<str> {
     let out: Vec<str> = []

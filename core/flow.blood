@@ -162,6 +162,9 @@ pub fn Queue.children(q: Queue, id: str) -> Vec<ChildJob> needs { Store } fails 
     for i in 2..4 {
         if r[i] is .List(keys) { for k in keys { out.push(child_of(k.as_text() ?? "", if i == 2 { ChildState.Failed } else { ChildState.Pending })) } }
     }
-    out.sort_by({ a, b => std.text.cmp("${a.queue}:${a.id}", "${b.queue}:${b.id}") })
+    out.sort_by({ a, b =>
+        let c = std.text.cmp(a.queue, b.queue)
+        if c is .Equal { std.text.cmp(a.id, b.id) } else { c }
+    })
     out
 }

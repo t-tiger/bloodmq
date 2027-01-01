@@ -135,11 +135,33 @@ pub fn Queue.upsert_schedule(q: Queue, s: Schedule) -> Option<str> needs { Store
     }
 }
 
+priv const ZONE_CACHE_TTL_MS: u64 = 3_600_000
+priv const MAX_SCHEDULE_CACHE: u64 = 128
+
+priv fn cached_zone(mut cache: ScheduleCache, name: str, now: u64) -> time.TimeZone needs { Zones } fails { Error } {
+    if name == "UTC" { return time.TimeZone.utc() }
+    if cache.zones.get_cloned(name) is .Some((at, z)) {
+        if now >= at && now - at < ZONE_CACHE_TTL_MS { return z }
+    }
+    let z = Zones.find(name)?
+    if cache.zones.len() >= MAX_SCHEDULE_CACHE { cache.zones = Map.new<str, (u64, time.TimeZone)>() }
+    cache.zones.insert(name.clone(), (now, z.clone()))
+    z
+}
+
+priv fn cached_cron(mut cache: ScheduleCache, pattern: str) -> Cron fails { Error } {
+    if cache.crons.get_cloned(pattern) is .Some(c) { return c }
+    let c = Cron.parse(pattern)?
+    if cache.crons.len() >= MAX_SCHEDULE_CACHE { cache.crons = Map.new<str, Cron>() }
+    cache.crons.insert(pattern.clone(), c.clone())
+    c
+}
+
 /// Adds the next run of the scheduler that made `job`. Every worker does this when it takes a
 /// scheduled job, before it runs it, so that a slow or failing job does not hold up the schedule.
-priv fn schedule_next(shop: Shop, job: Job) needs { Observer, Store, Zones, std.sys.Clock } {
+priv fn schedule_next(shop: Shop, mut cache: ScheduleCache, job: Job) needs { Observer, Store, Zones, std.sys.Clock } {
     if job.scheduler_id is .Some(id) {
-        let done = try advance(shop.q, job, id)
+        let done = try advance(shop.q, mut cache, job, id)
         if done is .Err(e) { Observer.observe(.StoreFailed { queue: shop.q.name(), error: e }) }
     }
 }
@@ -147,7 +169,7 @@ priv fn schedule_next(shop: Shop, job: Job) needs { Observer, Store, Zones, std.
 priv fn number_in(o: std.json.Value, key: str) -> Option<u64> { o.get_view(key).and_then({ move v => v.as_u64() }) }
 priv fn word_in(o: std.json.Value, key: str) -> Option<str> { o.get_view(key).and_then({ move v => v.as_str() }) }
 
-priv fn advance(q: Queue, job: Job, id: str) needs { Store, Zones, std.sys.Clock } fails { Error } {
+priv fn advance(q: Queue, mut cache: ScheduleCache, job: Job, id: str) needs { Store, Zones, std.sys.Clock } fails { Error } {
     let options = std.json.Value.parse(job.options) ?? .Null
     let .Some(repeat) = options.get_view("repeat") else { return }
     let count = (number_in(repeat, "count") ?? 0) + 1
@@ -158,8 +180,8 @@ priv fn advance(q: Queue, job: Job, id: str) needs { Store, Zones, std.sys.Clock
     let previous = number_in(options, "prevMillis") ?? 0
     let next = match word_in(repeat, "pattern") {
         .Some(pattern) => {
-            let zone = Zones.find(word_in(repeat, "tz") ?? "UTC")?
-            match Cron.parse(pattern)?.next_after(std.num.max(now, std.num.max(previous, number_in(repeat, "startDate") ?? 0)), zone) {
+            let zone = cached_zone(mut cache, word_in(repeat, "tz") ?? "UTC", now)?
+            match cached_cron(mut cache, pattern)?.next_after(std.num.max(now, std.num.max(previous, number_in(repeat, "startDate") ?? 0)), zone) {
                 .Some(t) => t
                 .None => return
             }
@@ -220,10 +242,38 @@ pub fn Queue.get_schedule(q: Queue, id: str) -> Option<SchedulerInfo> needs { St
 /// Schedulers from `offset`, with the soonest run first.
 pub fn Queue.schedules(q: Queue, offset: u64, limit: u64) -> Vec<SchedulerInfo> needs { Store } fails { Error } {
     if limit == 0 { return [] }
-    let .List(ids) = call_store(command(["ZRANGE", q.key("repeat"), "$offset", "${offset + limit - 1}"]))? else { return [] }
+    let .List(pairs) = call_store(command(["ZRANGE", q.key("repeat"), "$offset", "${offset + limit - 1}", "WITHSCORES"]))? else { return [] }
+    let ids: Vec<str> = []
+    let scores: Vec<u64> = []
+    let calls: Vec<Call> = []
+    let repeat_key = q.key("repeat")
+    // RESP3 returns `[[id, score], ...]`; RESP2 and the in-memory store return flat `[id, score, ...]`.
+    if pairs.len() > 0 && pairs[0] is .List(_) {
+        for pair in pairs {
+            if pair is .List(p) && p.len() >= 2 {
+                let id = p[0].as_text() ?? ""
+                let next_ms = parse_ms(p[1].as_text() ?? "0") ?? 0
+                ids.push(id.clone())
+                scores.push(next_ms)
+                calls.push(command(["HGETALL", "$repeat_key:$id"]))
+            }
+        }
+    } else {
+        let i: u64 = 0
+        while i + 1 < pairs.len() {
+            let id = pairs[i].as_text() ?? ""
+            let next_ms = parse_ms(pairs[i + 1].as_text() ?? "0") ?? 0
+            ids.push(id.clone())
+            scores.push(next_ms)
+            calls.push(command(["HGETALL", "$repeat_key:$id"]))
+            i += 2
+        }
+    }
+    if calls.len() == 0 { return [] }
+    let replies = call_all(calls)?
     let out: Vec<SchedulerInfo> = []
-    for id in ids {
-        if q.get_schedule(id.as_text() ?? "")? is .Some(s) { out.push(s) }
+    for j in 0..replies.len() {
+        if replies[j] is .List(fields) && fields.len() > 0 { out.push(info_of(ids[j], scores[j], fields)) }
     }
     out
 }
