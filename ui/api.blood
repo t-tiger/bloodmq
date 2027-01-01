@@ -79,8 +79,119 @@ priv fn counts_value(c: bloodmq.Counts) -> std.json.Value {
     o.finish()
 }
 
-priv fn shown_queues(config: Config) -> Vec<str> needs { bloodmq.Store } fails { bloodmq.Error } {
-    if config.queues.len() > 0 { config.queues.clone() } else { bloodmq.queue_names(config.prefix)? }
+priv fn ui_cmd(words: [str]) -> bloodmq.Call {
+    let args: Vec<bloodmq.Arg> = []
+    for w in words { args.push(.Text(w.clone())) }
+    .Command(move args)
+}
+
+priv fn ui_keys(q: bloodmq.Queue, parts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts { out.push(q.key(p)) }
+    out
+}
+
+priv fn ui_batch(calls: Vec<bloodmq.Call>) -> Vec<Result<bloodmq.Reply, bloodmq.StoreError>> needs { bloodmq.Store } fails { bloodmq.Error } {
+    if calls.len() == 0 { return [] }
+    try { bloodmq.Store.batch(calls, false)? } catch { e => fail .Store(e) }
+}
+
+priv fn ui_batch_ok(calls: Vec<bloodmq.Call>) -> Vec<bloodmq.Reply> needs { bloodmq.Store } fails { bloodmq.Error } {
+    let replies = ui_batch(calls)?
+    let out: Vec<bloodmq.Reply> = []
+    for r in replies {
+        match r {
+            .Ok(v) => out.push(v.clone())
+            .Err(e) => fail .Store(e.clone())
+        }
+    }
+    out
+}
+
+priv fn ui_count_at(items: Vec<bloodmq.Reply>, i: u64) -> u64 {
+    if i >= items.len() { return 0 }
+    let n = items[i].as_int() ?? 0
+    if n < 0 { 0 } else { n.to_u64() }
+}
+
+priv fn counts_call(q: bloodmq.Queue) -> bloodmq.Call {
+    let args: Vec<bloodmq.Arg> = []
+    for part in ["wait", "paused", "prioritized", "active", "delayed", "waiting-children", "completed", "failed"] { args.push(.Text(part.clone())) }
+    .Run { script: bloodmq.Script.get_counts(), keys: [q.key("")], args }
+}
+
+priv fn counts_of_reply(r: bloodmq.Reply) -> Option<bloodmq.Counts> {
+    let .List(n) = r else { return .None }
+    .Some(bloodmq.Counts {
+        waiting: ui_count_at(n, 0) + ui_count_at(n, 1)
+        prioritized: ui_count_at(n, 2)
+        active: ui_count_at(n, 3)
+        delayed: ui_count_at(n, 4)
+        waiting_children: ui_count_at(n, 5)
+        completed: ui_count_at(n, 6)
+        failed: ui_count_at(n, 7)
+    })
+}
+
+priv fn state_call(q: bloodmq.Queue, id: str) -> bloodmq.Call {
+    let keys = ui_keys(q, ["completed", "failed", "delayed", "active", "wait", "paused", "waiting-children", "prioritized"])
+    .Run { script: bloodmq.Script.get_state_v2(), keys, args: [.Text(id.clone())] }
+}
+
+priv fn state_key_of(s: bloodmq.JobState) -> str {
+    match s {
+        .Waiting => "wait"
+        _ => s.name()
+    }
+}
+
+priv fn ui_parse_ms(s: str) -> Option<u64> {
+    let whole: Option<u64> = try std.num.parse_u64(s)
+    if whole is .Some(_) { return whole }
+    let part: Option<f64> = try std.num.parse_f64(s)
+    match part {
+        .Some(x) if x >= 0.0 && x < 9.0e15 => .Some(x.to_u64())
+        _ => .None
+    }
+}
+
+priv fn due_from_score(r: bloodmq.Reply) -> Option<u64> {
+    let score: Option<f64> = match r.as_text() {
+        .Some(t) => try { .Some(std.num.parse_f64(t)?) } catch { _ => .None }
+        .None => .None
+    }
+    score.map({ move s => s.to_u64() / 4096 })
+}
+
+priv const RESERVED_IDS: [str; 19] = [
+    "active", "wait", "waiting-children", "paused", "id", "delayed", "prioritized", "stalled-check", "completed", "failed", "stalled"
+    "repeat", "limiter", "meta", "events", "pc", "marker", "de", "priority"
+]
+
+priv fn is_reserved_id(id: str) -> bool {
+    for r in RESERVED_IDS { if r == id { return true } }
+    false
+}
+
+priv fn is_valid_job_id(id: str) -> bool {
+    id.len() > 0 && !is_reserved_id(id) && (!id.contains(":") || id.starts_with("repeat:"))
+}
+
+priv fn ui_now_ms() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_u64() }
+
+priv fn shown_queues(config: Config, now: u64, cache: std.sync.Shared<std.sync.Mutex<DashCache>>, use_cache: bool) -> Vec<str> needs { bloodmq.Store } fails { bloodmq.Error } {
+    if config.queues.len() > 0 { return config.queues.clone() }
+    if use_cache {
+        let hit: Option<Vec<str>> = std.sync.Shared.with_mutex(cache, { mut d =>
+            if d.has_names && now >= d.names_at_ms && now - d.names_at_ms < NAMES_CACHE_TTL_MS { .Some(d.names.clone()) } else { .None }
+        })
+        if hit is .Some(names) { return names }
+    }
+    let names = bloodmq.queue_names(config.prefix)?
+    if use_cache {
+        std.sync.Shared.with_mutex(cache, { mut d => d.names = names.clone(); d.names_at_ms = now; d.has_names = true })
+    }
+    names
 }
 
 priv fn shows(config: Config, q: bloodmq.Queue) -> bool {
@@ -94,28 +205,58 @@ priv fn shown_queue(config: Config, name: str) -> bloodmq.Queue fails { Refused,
     q
 }
 
-priv fn queues_answer(config: Config, access: Access) -> std.json.Value needs { bloodmq.Store, std.sys.Clock } fails { bloodmq.Error } {
-    let rows: Vec<std.json.Value> = []
-    for name in shown_queues(config)? {
-        let q = bloodmq.Queue.with_prefix(config.prefix, name)?
-        let o = std.json.object()
-        o.push("name", text_value(name))
-        // One queue whose keys are damaged must not hide the others. A lost connection concerns them all.
-        let seen: Option<(bool, bloodmq.Counts)> = try { .Some((q.is_paused()?, q.counts()?)) } catch {
-            bloodmq.Error.Store(.Unavailable(why)) => fail .Store(.Unavailable(why))
-            bloodmq.Error.Store(.Timeout) => fail .Store(.Timeout)
-            _ => .None
+priv fn queues_answer(config: Config, access: Access, cache: std.sync.Shared<std.sync.Mutex<DashCache>>, use_cache: bool) -> std.json.Value needs { bloodmq.Store, std.sys.Clock } fails { bloodmq.Error } {
+    let now = ui_now_ms()
+    let cached_rows: Option<Vec<std.json.Value>> = if use_cache {
+        std.sync.Shared.with_mutex(cache, { mut d =>
+            if d.has_overview && now >= d.overview_at_ms && now - d.overview_at_ms < OVERVIEW_CACHE_TTL_MS { .Some(d.overview.clone()) } else { .None }
+        })
+    } else { .None }
+    let rows: Vec<std.json.Value> = match cached_rows {
+        .Some(r) => r
+        .None => {
+            let names = shown_queues(config, now, cache, use_cache)?
+            let calls: Vec<bloodmq.Call> = []
+            for name in names {
+                let q = bloodmq.Queue.with_prefix(config.prefix, name)?
+                calls.push(ui_cmd(["HEXISTS", q.key("meta"), "paused"]))
+                calls.push(counts_call(q))
+            }
+            let replies = ui_batch(calls)?
+            let fresh: Vec<std.json.Value> = []
+            for i in 0..names.len() {
+                let o = std.json.object()
+                o.push("name", text_value(names[i]))
+                let r_paused = replies[i * 2]
+                let r_counts = replies[i * 2 + 1]
+                // One queue whose keys are damaged must not hide the others. A lost connection concerns them all.
+                if r_paused is .Err(.Unavailable(why)) { fail .Store(.Unavailable(why.clone())) }
+                if r_paused is .Err(.Timeout) { fail .Store(.Timeout) }
+                if r_counts is .Err(.Unavailable(why)) { fail .Store(.Unavailable(why.clone())) }
+                if r_counts is .Err(.Timeout) { fail .Store(.Timeout) }
+                let seen: Option<(bool, bloodmq.Counts)> = match (r_paused, r_counts) {
+                    (.Ok(p), .Ok(c)) => match counts_of_reply(c) {
+                        .Some(counts) => .Some((p.as_int() == .Some(1), counts))
+                        .None => .None
+                    }
+                    _ => .None
+                }
+                o.push("readable", .Bool { value: seen is .Some(_) })
+                let (paused, counts) = seen ?? (false, bloodmq.Counts {})
+                o.push("paused", .Bool { value: paused })
+                o.push("counts", counts_value(counts))
+                fresh.push(o.finish())
+            }
+            if use_cache {
+                std.sync.Shared.with_mutex(cache, { mut d => d.overview = fresh.clone(); d.overview_at_ms = now; d.has_overview = true })
+            }
+            fresh
         }
-        o.push("readable", .Bool { value: seen is .Some(_) })
-        let (paused, counts) = seen ?? (false, bloodmq.Counts {})
-        o.push("paused", .Bool { value: paused })
-        o.push("counts", counts_value(counts))
-        rows.push(o.finish())
     }
     let o = std.json.object()
     o.push("queues", list_value(rows))
     o.push("write", .Bool { value: access == Access.Write })
-    o.push("now", count_value((std.sys.Clock.wall().ns / 1_000_000).to_u64()))
+    o.push("now", count_value(now))
     o.finish()
 }
 
@@ -126,16 +267,48 @@ priv fn shorten(s: str, most: u64) -> str {
     "${s[0..std.text.floor_char_boundary(s, most)]}…"
 }
 
-priv fn due_of(q: bloodmq.Queue, id: str) -> Option<u64> needs { bloodmq.Store } fails { bloodmq.Error } { q.due_times([id.clone()])?[0] }
+/// Lightweight job summary loaded via `HMGET` (avoids transferring `returnvalue`, `stacktrace`, etc.).
+priv struct SummaryRow {
+    id: str
+    name: str
+    data: str
+    options: str
+    added_ms: u64
+    started_ms: Option<u64>
+    finished_ms: Option<u64>
+    priority: u64
+    attempts_made: u64
+    failed_reason: Option<str>
+}
 
-/// The part of a job that a list shows.
-priv fn summary(j: bloodmq.Job, state: bloodmq.JobState, due: Option<u64>, hidden: Vec<str>) -> std.json.ObjectBuilder {
+priv fn hmget_summary_call(q: bloodmq.Queue, id: str) -> bloodmq.Call {
+    ui_cmd(["HMGET", q.key(id), "name", "data", "opts", "timestamp", "processedOn", "finishedOn", "priority", "atm", "failedReason"])
+}
+
+priv fn summary_of_hmget(id: str, r: bloodmq.Reply) -> Option<SummaryRow> {
+    let .List(vals) = r else { return .None }
+    if vals.len() < 9 || !vals.any({ v => !(v is .Nil) }) { return .None }
+    .Some(SummaryRow {
+        id: id.clone()
+        name: vals[0].as_text() ?? ""
+        data: vals[1].as_text() ?? "{}"
+        options: vals[2].as_text() ?? "{}"
+        added_ms: vals[3].as_text().and_then({ move s => ui_parse_ms(s) }) ?? 0
+        started_ms: vals[4].as_text().and_then({ move s => ui_parse_ms(s) })
+        finished_ms: vals[5].as_text().and_then({ move s => ui_parse_ms(s) })
+        priority: vals[6].as_text().and_then({ move s => ui_parse_ms(s) }) ?? 0
+        attempts_made: vals[7].as_text().and_then({ move s => ui_parse_ms(s) }) ?? 0
+        failed_reason: vals[8].as_text()
+    })
+}
+
+priv fn summary_row_json(j: SummaryRow, state: bloodmq.JobState, due: Option<u64>, redacted_data: str) -> std.json.ObjectBuilder {
     let options = std.json.Value.parse(j.options) ?? .Null
     let o = std.json.object()
     o.push("id", text_value(j.id))
     o.push("name", text_value(j.name))
     o.push("state", text_value(state.name()))
-    o.push("snippet", text_value(shorten(redact_text(j.data, hidden).encode(), SNIPPET_CHARS)))
+    o.push("snippet", text_value(shorten(redacted_data, SNIPPET_CHARS)))
     o.push("added", count_value(j.added_ms))
     o.push("started", time_value(j.started_ms))
     o.push("finished", time_value(j.finished_ms))
@@ -147,41 +320,131 @@ priv fn summary(j: bloodmq.Job, state: bloodmq.JobState, due: Option<u64>, hidde
     o
 }
 
-priv fn add_rows(q: bloodmq.Queue, state: bloodmq.JobState, jobs: Vec<bloodmq.Job>, hidden: Vec<str>, mut rows: Vec<std.json.Value>) needs { bloodmq.Store } fails { bloodmq.Error } {
-    let due = if state is .Delayed { q.due_times(jobs.map({ j => j.id.clone() }))? } else { [] }
-    for i in 0..jobs.len() { rows.push(summary(jobs[i], state, if i < due.len() { due[i] } else { .None }, hidden).finish()) }
+priv fn ids_call(q: bloodmq.Queue, state: bloodmq.JobState, offset: u64, limit: u64) -> (bloodmq.Call, bool) {
+    let key = q.key(state_key_of(state))
+    let last = offset + limit - 1
+    match state {
+        .Waiting | .Active => (ui_cmd(["LRANGE", key, "-${last + 1}", "-${offset + 1}"]), true)
+        .Delayed => (ui_cmd(["ZRANGE", key, "$offset", "$last", "WITHSCORES"]), false)
+        .Prioritized => (ui_cmd(["ZRANGE", key, "$offset", "$last"]), false)
+        _ => (ui_cmd(["ZREVRANGE", key, "$offset", "$last"]), false)
+    }
 }
 
-priv fn page_answer(q: bloodmq.Queue, state: bloodmq.JobState, offset: u64, limit: u64, hidden: Vec<str>) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
+priv fn parse_ids_reply(r: bloodmq.Reply, state: bloodmq.JobState, reverse: bool) -> (Vec<str>, Vec<Option<u64>>) fails { bloodmq.Error } {
+    let .List(items) = r else { fail .Store(.Protocol("unexpected reply to a listing")) }
+    let ids: Vec<str> = []
+    let dues: Vec<Option<u64>> = []
+    if state is .Delayed {
+        // RESP3 returns `[[id, score], ...]`; RESP2 and the in-memory store return flat `[id, score, ...]`.
+        if items.len() > 0 && items[0] is .List(_) {
+            for pair in items {
+                if pair is .List(p) && p.len() >= 2 {
+                    ids.push(p[0].as_text() ?? "")
+                    dues.push(due_from_score(p[1]))
+                }
+            }
+        } else {
+            let i: u64 = 0
+            while i + 1 < items.len() {
+                ids.push(items[i].as_text() ?? "")
+                dues.push(due_from_score(items[i + 1]))
+                i += 2
+            }
+        }
+    } else {
+        for item in items { ids.push(item.as_text() ?? "") }
+        if reverse { ids.reverse() }
+    }
+    (ids, dues)
+}
+
+priv fn fetch_summaries(q: bloodmq.Queue, ids: Vec<str>) -> Vec<Option<SummaryRow>> needs { bloodmq.Store } fails { bloodmq.Error } {
+    if ids.len() == 0 { return [] }
+    let calls: Vec<bloodmq.Call> = []
+    for id in ids { calls.push(hmget_summary_call(q, id)) }
+    let replies = ui_batch_ok(calls)?
+    let out: Vec<Option<SummaryRow>> = []
+    for i in 0..ids.len() { out.push(summary_of_hmget(ids[i], replies[i])) }
+    out
+}
+
+priv fn page_answer(q: bloodmq.Queue, state: bloodmq.JobState, offset: u64, limit: u64, hidden: HiddenNames) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
+    let capped = std.num.min(limit, MAX_PAGE)
     let rows: Vec<std.json.Value> = []
-    add_rows(q, state, q.list(state, offset, std.num.min(limit, MAX_PAGE))?, hidden, mut rows)?
+    let total: u64 = 0
+    if capped == 0 {
+        total = q.counts()?.of(state)
+    } else {
+        let (call, reverse) = ids_call(q, state, offset, capped)
+        let first = ui_batch_ok([call, counts_call(q)])?
+        let (ids, dues) = parse_ids_reply(first[0], state, reverse)?
+        total = counts_of_reply(first[1]).map({ move c => c.of(state) }) ?? 0
+        let found = fetch_summaries(q, ids)?
+        for i in 0..found.len() {
+            if found[i] is .Some(j) {
+                let due: Option<u64> = if i < dues.len() { dues[i] } else { .None }
+                let redacted = redact_text(j.data, hidden).encode()
+                rows.push(summary_row_json(j, state, due, redacted).finish())
+            }
+        }
+    }
     let o = std.json.object()
     o.push("jobs", list_value(rows))
-    o.push("total", count_value(q.counts()?.of(state)))
+    o.push("total", count_value(total))
     o.finish()
 }
 
-/// Whether the text occurs in what the reader could see of the job. A hidden value never matches,
-/// because the match would give it away.
-priv fn matches(j: bloodmq.Job, wanted: str, hidden: Vec<str>) -> bool {
-    let seen = [j.id.clone(), j.name.clone(), j.failed_reason.clone() ?? "", redact_text(j.data, hidden).encode()]
-    seen.any({ s => std.text.lower(s).contains(wanted) })
+/// Whether the text occurs in what the reader could see of the job. Returns the redacted payload
+/// string when matched so the caller does not redact `j.data` a second time. A hidden value never
+/// matches, because the match would give it away.
+priv fn match_row(j: SummaryRow, wanted: str, hidden: HiddenNames) -> Option<str> {
+    if std.text.lower(j.id).contains(wanted) || std.text.lower(j.name).contains(wanted) || std.text.lower(j.failed_reason ?? "").contains(wanted) {
+        return .Some(redact_text(j.data, hidden).encode())
+    }
+    let redacted = redact_text(j.data, hidden).encode()
+    if std.text.lower(redacted).contains(wanted) { .Some(redacted) } else { .None }
 }
 
-priv fn search_answer(q: bloodmq.Queue, state: bloodmq.JobState, text: str, hidden: Vec<str>) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
+priv fn search_answer(q: bloodmq.Queue, state: bloodmq.JobState, text: str, hidden: HiddenNames) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
     let wanted = std.text.lower(text)
     let rows: Vec<std.json.Value> = []
-    let total = q.counts()?.of(state)
-    let scanned: u64 = 0
-    // An exact id is found in any state and at any depth.
-    if q.get(text)? is .Some(j) {
-        if q.state(text)? is .Some(s) { rows.push(summary(j, s, due_of(q, text)?, hidden).finish()) }
+    let check_exact = is_valid_job_id(text)
+    let init_calls: Vec<bloodmq.Call> = [counts_call(q)]
+    if check_exact {
+        init_calls.push(hmget_summary_call(q, text))
+        init_calls.push(state_call(q, text))
+        init_calls.push(ui_cmd(["ZSCORE", q.key("delayed"), text.clone()]))
     }
+    let init = ui_batch_ok(init_calls)?
+    let total = counts_of_reply(init[0]).map({ move c => c.of(state) }) ?? 0
+    // An exact id is found in any state and at any depth.
+    if check_exact {
+        if summary_of_hmget(text, init[1]) is .Some(j) {
+            if bloodmq.JobState.parse(init[2].as_text() ?? "") is .Some(s) {
+                let due = due_from_score(init[3])
+                let redacted = redact_text(j.data, hidden).encode()
+                rows.push(summary_row_json(j, s, due, redacted).finish())
+            }
+        }
+    }
+    let scanned: u64 = 0
     while scanned < std.num.min(total, MAX_SCAN) && rows.len() < MAX_PAGE {
-        let part = q.list(state, scanned, MAX_PAGE)?
-        let hits: Vec<bloodmq.Job> = []
-        for j in part { if j.id != text && matches(j, wanted, hidden) { hits.push(j.clone()) } }
-        add_rows(q, state, hits, hidden, mut rows)?
+        let (call, reverse) = ids_call(q, state, scanned, MAX_PAGE)
+        let id_reply = try { bloodmq.Store.call(call)? } catch { e => fail .Store(e) }
+        let (ids, dues) = parse_ids_reply(id_reply, state, reverse)?
+        let found = fetch_summaries(q, ids)?
+        for i in 0..found.len() {
+            if rows.len() >= MAX_PAGE { break }
+            if found[i] is .Some(j) {
+                if j.id != text {
+                    if match_row(j, wanted, hidden) is .Some(redacted) {
+                        let due: Option<u64> = if i < dues.len() { dues[i] } else { .None }
+                        rows.push(summary_row_json(j, state, due, redacted).finish())
+                    }
+                }
+            }
+        }
         scanned += MAX_PAGE
     }
     let o = std.json.object()
@@ -192,11 +455,102 @@ priv fn search_answer(q: bloodmq.Queue, state: bloodmq.JobState, text: str, hidd
     o.finish()
 }
 
-priv fn job_answer(q: bloodmq.Queue, id: str, hidden: Vec<str>) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
-    let .Some(j) = q.get(id)? else { fail .JobNotFound }
-    let .Some(state) = q.state(id)? else { fail .JobNotFound }
-    let o = summary(j, state, due_of(q, id)?, hidden)
-    o.push("data", redact_text(j.data, hidden))
+priv struct JobDetail {
+    id: str
+    name: str
+    data: str
+    options: str
+    added_ms: u64
+    delay_ms: u64 = 0
+    priority: u64 = 0
+    attempts_made: u64 = 0
+    attempts_started: u64 = 0
+    stalled: u64 = 0
+    progress: Option<str> = .None
+    started_ms: Option<u64> = .None
+    finished_ms: Option<u64> = .None
+    failed_reason: Option<str> = .None
+    traces: Vec<str> = []
+    result: Option<str> = .None
+    parent: Option<bloodmq.ParentRef> = .None
+    scheduler_id: Option<str> = .None
+    worker: Option<str> = .None
+}
+
+priv fn job_of_hgetall(id: str, fields: Vec<bloodmq.Reply>) -> JobDetail {
+    let j = JobDetail { id: id.clone(), name: "", data: "{}", options: "{}", added_ms: 0 }
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let field = fields[i].as_text() ?? ""
+        let value = fields[i + 1].as_text() ?? ""
+        i += 2
+        match field {
+            "name" => j.name = value
+            "data" => j.data = value
+            "opts" => j.options = value
+            "timestamp" => j.added_ms = ui_parse_ms(value) ?? 0
+            "delay" => j.delay_ms = ui_parse_ms(value) ?? 0
+            "priority" => j.priority = ui_parse_ms(value) ?? 0
+            "atm" => j.attempts_made = ui_parse_ms(value) ?? 0
+            "ats" => j.attempts_started = ui_parse_ms(value) ?? 0
+            "stc" => j.stalled = ui_parse_ms(value) ?? 0
+            "progress" => j.progress = if value.len() == 0 { .None } else { .Some(value) }
+            "processedOn" => j.started_ms = ui_parse_ms(value)
+            "finishedOn" => j.finished_ms = ui_parse_ms(value)
+            "failedReason" => j.failed_reason = .Some(value)
+            "stacktrace" => j.traces = std.json.decode<Vec<str>>(value) ?? []
+            "returnvalue" => j.result = .Some(value)
+            "parent" => {
+                let v = std.json.Value.parse(value) ?? .Null
+                let pid = v.get_view("id").and_then({ move x => x.as_str() })
+                let pq = v.get_view("queueKey").and_then({ move x => x.as_str() })
+                j.parent = match (pid, pq) {
+                    (.Some(pid), .Some(pq)) => .Some(bloodmq.ParentRef { id: pid, queue: pq })
+                    _ => .None
+                }
+            }
+            "rjk" => j.scheduler_id = if value.len() == 0 { .None } else { .Some(value) }
+            "pb" => j.worker = if value.len() == 0 { .None } else { .Some(value) }
+            _ => ()
+        }
+    }
+    j
+}
+
+priv fn job_answer(q: bloodmq.Queue, id: str, hidden: HiddenNames) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
+    if !is_valid_job_id(id) { fail .JobNotFound }
+    let key = q.key(id)
+    let replies = ui_batch_ok([
+        ui_cmd(["HGETALL", key.clone()])
+        state_call(q, id)
+        ui_cmd(["ZSCORE", q.key("delayed"), id.clone()])
+        ui_cmd(["HLEN", "$key:processed"])
+        ui_cmd(["HLEN", "$key:failed"])
+        ui_cmd(["ZCARD", "$key:unsuccessful"])
+        ui_cmd(["SCARD", "$key:dependencies"])
+    ])?
+    let .List(fields) = replies[0] else { fail .JobNotFound }
+    if fields.len() == 0 { fail .JobNotFound }
+    let .Some(state) = bloodmq.JobState.parse(replies[1].as_text() ?? "") else { fail .JobNotFound }
+    let j = job_of_hgetall(id, fields)
+    let due = due_from_score(replies[2])
+    let has_children = (replies[3].as_int() ?? 0) > 0 || (replies[4].as_int() ?? 0) > 0 || (replies[5].as_int() ?? 0) > 0 || (replies[6].as_int() ?? 0) > 0
+    let redacted_data = redact_text(j.data, hidden)
+    let options_val = std.json.Value.parse(j.options) ?? .Null
+    let o = std.json.object()
+    o.push("id", text_value(j.id))
+    o.push("name", text_value(j.name))
+    o.push("state", text_value(state.name()))
+    o.push("snippet", text_value(shorten(redacted_data.encode(), SNIPPET_CHARS)))
+    o.push("added", count_value(j.added_ms))
+    o.push("started", time_value(j.started_ms))
+    o.push("finished", time_value(j.finished_ms))
+    o.push("due", time_value(due))
+    o.push("priority", count_value(j.priority))
+    o.push("attemptsMade", count_value(j.attempts_made))
+    o.push("attempts", count_value(number_option(options_val, "attempts") ?? 1))
+    o.push("reason", match j.failed_reason { .Some(r) => text_value(shorten(r, 300)), .None => .Null })
+    o.push("data", redacted_data)
     o.push("options", redact_text(j.options, hidden))
     o.push("result", match j.result { .Some(r) => redact_text(r, hidden), .None => .Null })
     o.push("progress", match j.progress { .Some(p) => redact_text(p, hidden), .None => .Null })
@@ -215,7 +569,7 @@ priv fn job_answer(q: bloodmq.Queue, id: str, hidden: Vec<str>) -> std.json.Valu
         }
         .None => .Null
     })
-    o.push("hasChildren", .Bool { value: q.children(id)?.len() > 0 })
+    o.push("hasChildren", .Bool { value: has_children })
     o.finish()
 }
 
@@ -226,50 +580,131 @@ priv fn queue_of(qualified: str) -> bloodmq.Queue fails { bloodmq.Error } {
     bloodmq.Queue.with_prefix(std.text.join(parts, ":"), name)?
 }
 
-priv fn flow_node(config: Config, q: bloodmq.Queue, id: str, depth: u64, mut left: u64) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
+priv struct FlowRef {
+    q: bloodmq.Queue
+    id: str
+}
+
+priv struct FlowRecord {
+    q: bloodmq.Queue
+    id: str
+    shown: bool
+    name: Option<str>
+    state: Option<str>
+    child_indices: Vec<u64>
+    more: u64
+}
+
+priv fn split_child_key(key: str) -> Option<FlowRef> fails { bloodmq.Error } {
+    let parts = key.split(":")
+    if parts.len() < 3 { return .None }
+    let id = parts.pop() ?? ""
+    let q = queue_of(std.text.join(parts, ":"))?
+    .Some(FlowRef { q, id })
+}
+
+priv fn build_flow_json(nodes: Vec<FlowRecord>, idx: u64) -> std.json.Value {
+    let n = nodes[idx]
     let o = std.json.object()
-    o.push("queue", text_value(q.name()))
-    o.push("prefix", text_value(q.prefix()))
-    o.push("id", text_value(id))
-    // A flow can reach into a queue that this dashboard does not show.
-    let shown = shows(config, q)
-    o.push("shown", .Bool { value: shown })
-    if !shown {
+    o.push("queue", text_value(n.q.name()))
+    o.push("prefix", text_value(n.q.prefix()))
+    o.push("id", text_value(n.id))
+    o.push("shown", .Bool { value: n.shown })
+    if !n.shown {
         o.push("children", list_value([]))
         o.push("more", count_value(0))
         return o.finish()
     }
-    let found = q.get(id)?
-    o.push("name", maybe_text(found.map({ move j => j.name })))
-    o.push("state", maybe_text(q.state(id)?.map({ move s => s.name() })))
+    o.push("name", maybe_text(n.name))
+    o.push("state", maybe_text(n.state))
     let children: Vec<std.json.Value> = []
-    let more: u64 = 0
-    for c in q.children(id)? {
-        if left == 0 || depth == 0 { more += 1; continue }
-        left -= 1
-        children.push(flow_node(config, queue_of(c.queue)?, c.id, depth - 1, mut left)?)
-    }
+    for c_idx in n.child_indices { children.push(build_flow_json(nodes, c_idx)) }
     o.push("children", list_value(children))
-    o.push("more", count_value(more))
+    o.push("more", count_value(n.more))
     o.finish()
 }
 
 /// The whole flow that a job belongs to, from its topmost parent that still exists.
+/// Walks ancestors with single-field `HGET parent`, then expands descendants level-by-level in
+/// batched round trips using `HGET name`, `getStateV2`, and key-only child lookups.
 priv fn flow_answer(config: Config, q: bloodmq.Queue, id: str) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
     let (top, top_id) = (q.clone(), id.clone())
-    for _ in 0..MAX_FLOW_DEPTH {
-        let .Some(j) = top.get(top_id)? else { break }
-        let .Some(p) = j.parent else { break }
-        let up = queue_of(p.queue)?
-        if !shows(config, up) || up.get(p.id)? is .None { break }
-        top = up
-        top_id = p.id.clone()
+    if is_valid_job_id(top_id) {
+        let cur_parent = try { bloodmq.Store.call(ui_cmd(["HGET", top.key(top_id), "parent"]))? } catch { e => fail .Store(e) }
+        for _ in 0..MAX_FLOW_DEPTH {
+            let .Some(raw) = cur_parent.as_text() else { break }
+            let v = std.json.Value.parse(raw) ?? .Null
+            let .Some(pid) = v.get_view("id").and_then({ move x => x.as_str() }) else { break }
+            let .Some(pq) = v.get_view("queueKey").and_then({ move x => x.as_str() }) else { break }
+            let up = queue_of(pq)?
+            if !shows(config, up) || !is_valid_job_id(pid) { break }
+            let up_check = ui_batch_ok([ui_cmd(["EXISTS", up.key(pid)]), ui_cmd(["HGET", up.key(pid), "parent"])])?
+            if up_check[0].as_int() != .Some(1) { break }
+            top = up
+            top_id = pid
+            cur_parent = up_check[1].clone()
+        }
     }
+    let nodes: Vec<FlowRecord> = [FlowRecord { q: top.clone(), id: top_id.clone(), shown: shows(config, top), name: .None, state: .None, child_indices: [], more: 0 }]
+    let frontier: Vec<u64> = [0]
     let left = MAX_FLOW_NODES
-    flow_node(config, top, top_id, MAX_FLOW_DEPTH, mut left)?
+    let depth: u64 = 0
+    while frontier.len() > 0 {
+        let active: Vec<u64> = []
+        let calls: Vec<bloodmq.Call> = []
+        for idx in frontier {
+            if !nodes[idx].shown { continue }
+            active.push(idx)
+            let nq = nodes[idx].q
+            let nid = nodes[idx].id
+            let key = nq.key(nid)
+            calls.push(ui_cmd(["HGET", key.clone(), "name"]))
+            calls.push(state_call(nq, nid))
+            calls.push(ui_cmd(["HKEYS", "$key:processed"]))
+            calls.push(ui_cmd(["HKEYS", "$key:failed"]))
+            calls.push(ui_cmd(["ZRANGE", "$key:unsuccessful", "0", "-1"]))
+            calls.push(ui_cmd(["SMEMBERS", "$key:dependencies"]))
+        }
+        if active.len() == 0 { break }
+        let replies = ui_batch_ok(calls)?
+        let next_frontier: Vec<u64> = []
+        for i in 0..active.len() {
+            let idx = active[i]
+            let base = i * 6
+            nodes[idx].name = replies[base].as_text()
+            nodes[idx].state = bloodmq.JobState.parse(replies[base + 1].as_text() ?? "").map({ move s => s.name() })
+            let raw_keys: Vec<str> = []
+            for k in 2..6 {
+                if replies[base + k] is .List(items) {
+                    for item in items {
+                        if item.as_text() is .Some(t) { raw_keys.push(t) }
+                    }
+                }
+            }
+            raw_keys.sort()
+            let child_indices: Vec<u64> = []
+            let more: u64 = 0
+            for rk in raw_keys {
+                if left == 0 || depth >= MAX_FLOW_DEPTH { more += 1; continue }
+                if split_child_key(rk)? is .Some(cref) {
+                    left -= 1
+                    let child_idx = nodes.len()
+                    let shown = shows(config, cref.q)
+                    nodes.push(FlowRecord { q: cref.q, id: cref.id, shown, name: .None, state: .None, child_indices: [], more: 0 })
+                    child_indices.push(child_idx)
+                    if shown { next_frontier.push(child_idx) }
+                }
+            }
+            nodes[idx].child_indices = child_indices
+            nodes[idx].more = more
+        }
+        frontier = next_frontier
+        depth += 1
+    }
+    build_flow_json(nodes, 0)
 }
 
-priv fn schedules_answer(q: bloodmq.Queue, hidden: Vec<str>) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
+priv fn schedules_answer(q: bloodmq.Queue, hidden: HiddenNames) -> std.json.Value needs { bloodmq.Store } fails { bloodmq.Error } {
     let rows: Vec<std.json.Value> = []
     for s in q.schedules(0, 500)? {
         let o = std.json.object()
@@ -301,17 +736,29 @@ priv struct Action {
     ids: Vec<str> = []
 }
 
-priv fn act_one(q: bloodmq.Queue, action: str, id: str) needs { bloodmq.Store } fails { bloodmq.Error } {
-    match action {
-        "retry" => q.retry(id)?
-        "promote" => q.promote(id)?
-        "remove" => q.remove(id)?
-        "remove-schedule" => if !q.remove_schedule(id)? { fail .Invalid("The scheduler is gone.") }
-        _ => fail .Invalid("There is no such action.")
+priv fn status_error(code: i64) -> bloodmq.Error {
+    match code {
+        -1 => .JobNotFound
+        -2 | -6 => .LockLost
+        -3 => .WrongState
+        -4 => .PendingChildren
+        -5 => .ParentNotFound
+        -8 => .BelongsToScheduler
+        -9 => .FailedChildren
+        -10 | -11 => .SchedulerConflict
+        _ => .Unknown(code)
     }
 }
 
-/// Runs an action, and says for each job whether it worked.
+priv fn push_failure(mut failures: Vec<std.json.Value>, id: str, e: bloodmq.Error) {
+    let o = std.json.object()
+    o.push("id", text_value(id))
+    o.push("error", text_value(refusal_of(e).message))
+    failures.push(o.finish())
+}
+
+/// Runs an action, and says for each job whether it worked. Bulk per-id actions are pipelined in
+/// batches instead of one round trip per job.
 priv fn act_answer(config: Config, body: [u8]) -> std.json.Value needs { bloodmq.Store, std.sys.Clock } fails { Refused, bloodmq.Error } {
     let text = try { std.text.from_utf8_slice(body)? } catch { _ => fail refuse(400, "The request is not text.") }
     let a = try { std.json.decode<Action>(text)? } catch { _ => fail refuse(400, "The request is not an action.") }
@@ -324,19 +771,115 @@ priv fn act_answer(config: Config, body: [u8]) -> std.json.Value needs { bloodmq
         "resume" => q.resume()?
         "retry-failed" => q.retry_all()?
         "promote-delayed" => q.promote_all()?
-        _ => {
+        "retry" => {
+            let calls: Vec<bloodmq.Call> = []
+            let suffix = ui_keys(q, ["events", "failed", "wait", "meta", "active", "marker", "prioritized", "pc"])
             for id in a.ids {
-                match try act_one(q, a.action, id) {
-                    .Ok(_) => done += 1
-                    .Err(.Store(e)) => fail .Store(e)
-                    .Err(e) => {
-                        let o = std.json.object()
-                        o.push("id", text_value(id))
-                        o.push("error", text_value(refusal_of(e).message))
-                        failures.push(o.finish())
+                let keys: Vec<str> = [q.key(id)]
+                for p in suffix { keys.push(p.clone()) }
+                let args: Vec<bloodmq.Arg> = [.Text(id.clone()), .Text("LPUSH"), .Text("failedReason"), .Text("failed"), .Text("0"), .Text("0")]
+                calls.push(.Run { script: bloodmq.Script.reprocess_job(), keys, args })
+            }
+            let replies = ui_batch(calls)?
+            for i in 0..a.ids.len() {
+                match replies[i] {
+                    .Err(e) => fail .Store(e.clone())
+                    .Ok(r) => match r.as_int() {
+                        .Some(n) if n < 0 => push_failure(mut failures, a.ids[i], status_error(n))
+                        .Some(_) => done += 1
+                        .None => fail .Store(.Protocol("expected a status"))
                     }
                 }
             }
+        }
+        "promote" => {
+            let calls: Vec<bloodmq.Call> = []
+            let keys = ui_keys(q, ["delayed", "wait", "paused", "meta", "prioritized", "active", "pc", "events", "marker"])
+            let base_key = q.key("")
+            for id in a.ids {
+                calls.push(.Run { script: bloodmq.Script.promote(), keys: keys.clone(), args: [.Text(base_key.clone()), .Text(id.clone())] })
+            }
+            let replies = ui_batch(calls)?
+            for i in 0..a.ids.len() {
+                match replies[i] {
+                    .Err(e) => fail .Store(e.clone())
+                    .Ok(r) => match r.as_int() {
+                        .Some(n) if n < 0 => push_failure(mut failures, a.ids[i], status_error(n))
+                        .Some(_) => done += 1
+                        .None => fail .Store(.Protocol("expected a status"))
+                    }
+                }
+            }
+        }
+        "remove" => {
+            let exists_calls: Vec<bloodmq.Call> = []
+            let valid_idx: Vec<u64> = []
+            let present = std.buf.filled<bool>(a.ids.len(), false)
+            for i in 0..a.ids.len() {
+                if !is_reserved_id(a.ids[i]) {
+                    valid_idx.push(i)
+                    exists_calls.push(ui_cmd(["EXISTS", q.key(a.ids[i])]))
+                }
+            }
+            let exists_replies = ui_batch_ok(exists_calls)?
+            let rm_calls: Vec<bloodmq.Call> = []
+            let rm_idx: Vec<u64> = []
+            let repeat_key = q.key("repeat")
+            let base_key = q.key("")
+            for k in 0..valid_idx.len() {
+                let i = valid_idx[k]
+                if exists_replies[k].as_int() == .Some(1) {
+                    present[i] = true
+                    rm_idx.push(i)
+                    rm_calls.push(.Run {
+                        script: bloodmq.Script.remove_job()
+                        keys: [q.key(a.ids[i]), repeat_key.clone()]
+                        args: [.Text(a.ids[i].clone()), .Text("1"), .Text(base_key.clone())]
+                    })
+                }
+            }
+            let rm_replies = ui_batch(rm_calls)?
+            let rm_pos: u64 = 0
+            for i in 0..a.ids.len() {
+                if !present[i] {
+                    push_failure(mut failures, a.ids[i], .JobNotFound)
+                    continue
+                }
+                let r = rm_replies[rm_pos]
+                rm_pos += 1
+                match r {
+                    .Err(e) => fail .Store(e.clone())
+                    .Ok(v) => match v.as_int() {
+                        .Some(n) if n < 0 => push_failure(mut failures, a.ids[i], status_error(n))
+                        .Some(0) => push_failure(mut failures, a.ids[i], .LockLost)
+                        .Some(_) => done += 1
+                        .None => fail .Store(.Protocol("expected a status"))
+                    }
+                }
+            }
+        }
+        "remove-schedule" => {
+            let calls: Vec<bloodmq.Call> = []
+            let keys = ui_keys(q, ["repeat", "delayed", "events"])
+            let base_key = q.key("")
+            for id in a.ids {
+                calls.push(.Run { script: bloodmq.Script.remove_job_scheduler(), keys: keys.clone(), args: [.Text(id.clone()), .Text(base_key.clone())] })
+            }
+            let replies = ui_batch(calls)?
+            for i in 0..a.ids.len() {
+                match replies[i] {
+                    .Err(e) => fail .Store(e.clone())
+                    .Ok(r) => match r.as_int() {
+                        .Some(0) => done += 1
+                        .Some(n) if n < 0 => push_failure(mut failures, a.ids[i], status_error(n))
+                        .Some(_) => push_failure(mut failures, a.ids[i], .Invalid("The scheduler is gone."))
+                        .None => fail .Store(.Protocol("expected a status"))
+                    }
+                }
+            }
+        }
+        _ => {
+            for id in a.ids { push_failure(mut failures, id, .Invalid("There is no such action.")) }
         }
     }
     let o = std.json.object()

@@ -3,8 +3,8 @@
 //
 // It works on copies and never changes this tree. The Redis server on port 26379 must be running, and
 // PostgreSQL on port 26432 for OUT-02.
-import { execFile } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { constants, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +34,7 @@ const breaks = [
   ['WEB-08', 'ui/app.blood', 'if access != Access.Write { fail', 'if access == Access.None { fail', 'WEB-08'],
   ['WEB-08', 'ui/app.blood', 'if access == Access.None { return', 'if false { return', 'WEB-08'],
   ['WEB-09', 'ui/redact.blood', 'redact_value(values[i], hidden)', 'values[i].clone()', 'WEB-09'],
-  ['WEB-09', 'ui/api.blood', 'redact_text(j.data, hidden).encode()]', 'j.data.clone()]', 'WEB-09'],
+  ['WEB-09', 'ui/api.blood', 'let redacted = redact_text(j.data, hidden).encode()\n    if std.text.lower(redacted)', 'let redacted = j.data.clone()\n    if std.text.lower(redacted)', 'WEB-09'],
   ['WEB-10', 'ui/app.blood', 'return site == "same-origin"', 'return site != "cross-site"', 'WEB-10'],
 ];
 
@@ -47,9 +47,17 @@ const test = (cwd, ...tests) => new Promise(done => execFile('blood', ['test', '
 
 const count = (out, name) => Number(new RegExp(`${name}=(\\d+)`).exec(out)?.[1] ?? 0);
 
+const mainDb = join(root, '.cache/main');
+// Warm `.cache/main` once so every mutation copy starts with pre-compiled dependencies and scripts.
+execFileSync('blood', ['check', '--db', '.cache/main'], { cwd: root, stdio: 'ignore' });
+
 function copy(name) {
   const dir = join(base, name);
   cpSync(root, dir, { recursive: true, filter: p => !/\/(\.cache|node_modules|docs)$/.test(p) });
+  if (existsSync(mainDb)) {
+    mkdirSync(join(dir, '.cache'), { recursive: true });
+    cpSync(mainDb, join(dir, '.cache/main'), { recursive: true, mode: constants.COPYFILE_FICLONE });
+  }
   symlinkSync(join(root, 'interop/node_modules'), join(dir, 'interop/node_modules'));
   return dir;
 }

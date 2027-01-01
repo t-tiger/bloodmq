@@ -11,21 +11,33 @@ pub fn default_redact() -> Vec<str> {
 
 /// `accessToken`, `access-token` and `ACCESS_TOKEN` are one name.
 priv fn plain_name(name: str) -> str {
-    let out = ""
-    for part in std.text.ascii_lower_str(name).split("_") { for p in part.split("-") { out.push(p) } }
-    out
+    let raw = std.bytes.of_str(name)
+    let out: Vec<u8> = []
+    for b in raw {
+        if b == 95 || b == 45 { continue }
+        if b >= 65 && b <= 90 { out.push(b + 32) } else { out.push(b) }
+    }
+    std.text.from_utf8_slice(out) ?? ""
 }
 
-/// The names to hide, in the form in which they are compared.
-priv fn plain_names(names: Vec<str>) -> Vec<str> { names.map({ n => plain_name(n) }) }
+/// The names to hide, indexed for O(1) lookup.
+priv struct HiddenNames {
+    set: Map<str, bool>
+}
 
-priv fn redact_value(v: std.json.Value, hidden: Vec<str>) -> std.json.Value {
+priv fn plain_names(names: Vec<str>) -> HiddenNames {
+    let set = Map.new<str, bool>()
+    for n in names { set.insert(plain_name(n), true) }
+    HiddenNames { set }
+}
+
+priv fn redact_value(v: std.json.Value, hidden: HiddenNames) -> std.json.Value {
     match v {
         .Object { keys, values } => {
             let o = std.json.object()
             for i in 0..keys.len() {
                 let name = plain_name(keys[i])
-                if hidden.any({ h => h == name }) { o.push(keys[i], .Str { value: REDACTED }) } else { o.push(keys[i], redact_value(values[i], hidden)) }
+                if hidden.set.contains(name) { o.push(keys[i], .Str { value: REDACTED }) } else { o.push(keys[i], redact_value(values[i], hidden)) }
             }
             o.finish()
         }
@@ -46,8 +58,8 @@ priv fn redact_value(v: std.json.Value, hidden: Vec<str>) -> std.json.Value {
 }
 
 /// `text` as JSON without hidden values. Text that is not JSON cannot be checked, so none of it is shown.
-priv fn redact_text(text: str, hidden: Vec<str>) -> std.json.Value {
-    if hidden.len() == 0 { return std.json.Value.parse(text) ?? .Str { value: text.clone() } }
+priv fn redact_text(text: str, hidden: HiddenNames) -> std.json.Value {
+    if hidden.set.len() == 0 { return std.json.Value.parse(text) ?? .Str { value: text.clone() } }
     match try std.json.Value.parse(text) {
         .Ok(v) => redact_value(v, hidden)
         .Err(_) => .Str { value: REDACTED }

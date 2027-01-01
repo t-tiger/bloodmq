@@ -198,6 +198,14 @@ pub fn web_access(q: bloodmq.Queue) needs { bloodmq.Store, std.sys.Clock, std.te
         assert send(shown(q), .None, .Get, page, "", "").0 == 403
         assert send(shown(q), .Read, .Get, page, "", "").0 == 200
     }
+    // Static assets support ETag/304 and gzip, while staying gated by Access.None.
+    let js = provide { bloodmq.ui.Gate.Everyone(.Read), bloodmq.ui.Dashboard(shown(q)) } { http.call(.Get, "/app.js", "Accept-Encoding: gzip\r\n", "") }
+    assert js.status == 200 && js.headers.contains("Content-Encoding: gzip") && js.headers.contains("Cache-Control: private, no-cache")
+    let etag_line = js.headers.split("\r\n").find({ l => l.starts_with("ETag: ") }) ?? ""
+    assert etag_line.len() > 6
+    let inm = "If-None-Match: ${etag_line[6..etag_line.len()]}\r\n"
+    assert send(shown(q), .Read, .Get, "/app.js", inm, "").0 == 304
+    assert send(shown(q), .None, .Get, "/app.js", inm, "").0 == 403
     let body = "{\"queue\":\"$name\",\"action\":\"remove\",\"ids\":[\"a\"]}"
     assert send(shown(q), .None, .Post, "/api/act", FROM_PAGE, body).0 == 403
     assert send(shown(q), .Read, .Post, "/api/act", FROM_PAGE, body).0 == 403

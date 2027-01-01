@@ -83,21 +83,28 @@ let write = false;
 let queues = null;
 const history = new Map();
 
+let queuesAt = 0;
+let inflight = null;
+
 async function call(path, options) {
   let r;
-  try { r = await fetch(`api/${path}`, { ...options, cache: 'no-store' }); } catch { throw Object.assign(new Error('The server cannot be reached.'), { status: 0 }); }
+  try { r = await fetch(`api/${path}`, { ...options, cache: 'no-store' }); } catch (e) {
+    if (e?.name === 'AbortError') throw e;
+    throw Object.assign(new Error('The server cannot be reached.'), { status: 0 });
+  }
   let body = null;
   try { body = await r.json(); } catch { /* A proxy can answer with something else. */ }
   if (!r.ok || !body) throw Object.assign(new Error(body?.error ?? `The server answered with status ${r.status}.`), { status: r.status });
   return body;
 }
-const get = (path, query) => call(`${path}?${new URLSearchParams(query)}`);
+const get = (path, query, signal) => call(`${path}?${new URLSearchParams(query)}`, signal ? { signal } : undefined);
 
-async function loadQueues() {
-  const r = await call('queues');
+async function loadQueues(signal) {
+  const r = await call('queues', signal ? { signal } : undefined);
   skew = r.now - Date.now();
   write = r.write;
   queues = r.queues;
+  queuesAt = Date.now();
   for (const q of queues) {
     const past = history.get(q.name) ?? [];
     past.push([r.now, backlog(q)]);
@@ -114,6 +121,7 @@ async function act(queue, action, ids, said) {
     if (r.failures.length) toast(`${r.done ? `${said(r.done)} ` : ''}${plural(r.failures.length, 'job')} could not be changed. ${reasons.join(' ')}`, true);
     else toast(said(r.done));
     picked.clear();
+    queuesAt = 0;
   } catch (e) { toast(e.message, true); }
   refresh();
 }
@@ -419,17 +427,29 @@ function render() {
   }
 }
 
+const TERMINAL = new Set(['completed', 'failed']);
+function flowTerminal(n) {
+  if (!n) return true;
+  if (n.shown && n.state && !TERMINAL.has(n.state)) return false;
+  return (n.children ?? []).every(flowTerminal);
+}
+
 let turnNo = 0;
 let timer;
 let last = 0;
 async function refresh() {
   clearTimeout(timer);
+  inflight?.abort();
+  const ctrl = new AbortController();
+  inflight = ctrl;
+  const { signal } = ctrl;
   const mine = ++turnNo;
   let every = 2000;
   try {
     const here = at;
-    // The overview's history goes on while another page is open.
-    const first = loadQueues();
+    // Skip polling the full overview every 2 s while inspecting a single job; refresh it every 10 s instead.
+    const needQueues = here.page !== 'job' || !queues || Date.now() - queuesAt >= 10000;
+    const first = needQueues ? loadQueues(signal) : Promise.resolve();
     let next = null;
     if (here.page === 'jobs') {
       if (!here.state) {
@@ -437,13 +457,15 @@ async function refresh() {
         const c = queues.find(q => q.name === here.queue)?.counts ?? {};
         here.state = ['failed', 'active', 'waiting', 'prioritized', 'delayed', 'waiting-children', 'completed'].find(s => c[s]) ?? 'waiting';
       }
-      next = await get('jobs', { queue: here.queue, state: here.state, ...(text ? { text } : { offset, limit: PAGE }) });
-    } else if (here.page === 'schedulers') next = await get('schedules', { queue: here.queue });
+      next = await get('jobs', { queue: here.queue, state: here.state, ...(text ? { text } : { offset, limit: PAGE }) }, signal);
+      if (text) every = 15000;
+    } else if (here.page === 'schedulers') next = await get('schedules', { queue: here.queue }, signal);
     else if (here.page === 'job') {
       try {
-        const job = await get('job', { queue: here.queue, id: here.id });
-        next = { job, flow: job.parent || job.hasChildren ? await get('flow', { queue: here.queue, id: here.id }) : null };
-      } catch (e) { if (e.status !== 404) throw e; next = { gone: true }; }
+        const job = await get('job', { queue: here.queue, id: here.id }, signal);
+        next = { job, flow: job.parent || job.hasChildren ? await get('flow', { queue: here.queue, id: here.id }, signal) : null };
+        if (TERMINAL.has(job.state) && flowTerminal(next.flow)) every = 10000;
+      } catch (e) { if (e?.name === 'AbortError' || e.status !== 404) throw e; next = { gone: true }; }
     }
     await first;
     if (mine !== turnNo) return;
@@ -453,7 +475,7 @@ async function refresh() {
     show('trouble');
     render();
   } catch (e) {
-    if (mine !== turnNo) return;
+    if (e?.name === 'AbortError' || mine !== turnNo) return;
     every = 5000;
     show('trouble', `${e.message} ${e.status === 403 ? '' : last ? `This is how things were at ${near(last)}. Trying again.` : 'Trying again.'}`);
     if (!queues) show('main');
